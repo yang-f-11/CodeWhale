@@ -15,6 +15,7 @@ ARCH="${CODEWHALE_DIST_ARCH:-linux-x64}"
 DIST_ROOT="$ROOT/dist"
 PKG_NAME="codewhale-${ARCH}-v${VERSION}"
 PKG_DIR="$DIST_ROOT/$PKG_NAME"
+RELEASE_MD="$DIST_ROOT/$PKG_NAME.md"
 
 echo "==> Packaging CodeWhale ${VERSION} for ${ARCH}"
 echo "==> Using binaries from ${BIN_DIR}"
@@ -97,7 +98,7 @@ echo "  # edit api_key/base_url/model, then run: codewhale doctor"
 EOF
 chmod 0755 "$PKG_DIR/install.sh"
 
-cat > "$PKG_DIR/README.distribution.md" <<EOF
+cat > "$RELEASE_MD" <<EOF
 # CodeWhale — Linux Distribution Guide
 
 Version: ${VERSION}
@@ -238,6 +239,7 @@ also switch to OpenRouter and configure a valid OpenRouter API key.
 - \`docs/INSTALL.md\`, \`docs/CONFIGURATION.md\`, \`docs/PROVIDERS.md\`, \`docs/SUBAGENTS.md\`
 - \`npm/codewhale/\` wrapper package files
 EOF
+cp "$RELEASE_MD" "$PKG_DIR/README.distribution.md"
 
 (
   cd "$PKG_DIR"
@@ -251,3 +253,4 @@ EOF
 rm -rf "$PKG_DIR"
 
 echo "==> Package created: $DIST_ROOT/$PKG_NAME.tar.gz"
+echo "==> Release notes created: $RELEASE_MD"
