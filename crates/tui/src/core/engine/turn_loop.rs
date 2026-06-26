@@ -145,6 +145,12 @@ impl Engine {
         // (OSC 9 ; 4 indeterminate progress + title spinner).
         crate::tui::notifications::set_taskbar_progress_busy();
         crate::tui::notifications::start_title_animation("CodeWhale");
+        let goal_auto_continue_at_turn_start = self
+            .config
+            .goal_state
+            .lock()
+            .map(|state| state.snapshot().should_auto_continue())
+            .unwrap_or(false);
 
         let client = self
             .deepseek_client
@@ -1335,6 +1341,7 @@ impl Engine {
                     .goal_continuation_message_if_needed(
                         tool_registry,
                         &mut goal_continuations_this_turn,
+                        Some(current_text_visible.as_str()),
                     )
                     .await
                 {
@@ -2243,6 +2250,7 @@ impl Engine {
             // denial that should not.
             let mut step_error_categories: Vec<ErrorCategory> = Vec::new();
             let mut stop_after_plan_tool = false;
+            let mut stop_after_terminal_goal_tool: Option<crate::tools::goal::GoalSnapshot> = None;
             let mut loop_guard_halt: Option<String> = None;
 
             for outcome in outcomes.into_iter().flatten() {
@@ -2315,6 +2323,10 @@ impl Engine {
                             }],
                         })
                         .await;
+
+                        if stop_after_terminal_goal_tool.is_none() {
+                            stop_after_terminal_goal_tool = terminal_goal_snapshot;
+                        }
                     }
                     Err(e) => {
                         match loop_guard.record_outcome(&outcome.name, false) {
@@ -2367,6 +2379,19 @@ impl Engine {
                 break;
             }
 
+            if let Some(snapshot) = stop_after_terminal_goal_tool {
+                self.emit_goal_updated().await;
+                let terminal_notice = terminal_goal_status_message(&snapshot);
+                let _ = self
+                    .tx_event
+                    .send(Event::GoalTerminalNotice {
+                        message: terminal_notice.clone(),
+                    })
+                    .await;
+                let _ = self.tx_event.send(Event::status(terminal_notice)).await;
+                break;
+            }
+
             if let Some(message) = loop_guard_halt {
                 crate::logging::warn(message.clone());
                 let _ = self.tx_event.send(Event::status(message.clone())).await;
@@ -2407,6 +2432,7 @@ impl Engine {
         &self,
         tool_registry: Option<&crate::tools::ToolRegistry>,
         continuations_this_turn: &mut u32,
+        assistant_text: Option<&str>,
     ) -> Option<String> {
         let registry = tool_registry?;
         if !registry.contains("update_goal") {
@@ -2421,7 +2447,7 @@ impl Engine {
             }
         };
 
-        if !snapshot.is_active() {
+        if !snapshot.should_auto_continue() {
             return None;
         }
 
@@ -2469,6 +2495,7 @@ impl Engine {
         *continuations_this_turn = (*continuations_this_turn).saturating_add(1);
         match self.config.goal_state.lock() {
             Ok(mut state) => {
+                state.reset_completion_gate_corrections();
                 state.record_continuation();
                 snapshot = state.snapshot();
             }
@@ -2965,6 +2992,198 @@ mod tests {
         assert!(!status.contains("runtime_event"));
         assert!(!status.contains("manual exec_shell_wait polling"));
         assert!(!status.contains("stderr_tail"));
+    }
+
+    fn goal_test_registry(
+        goal_state: crate::tools::goal::SharedGoalState,
+    ) -> crate::tools::ToolRegistry {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let context = crate::tools::ToolContext::new(tmp.path().to_path_buf());
+        crate::tools::ToolRegistryBuilder::new()
+            .with_goal_tools(goal_state)
+            .build(context)
+    }
+
+    fn create_host_auto_goal(engine: &Engine, objective: &str) {
+        let mut state = engine.config.goal_state.lock().expect("goal lock");
+        state.sync_from_host_status(
+            Some(objective),
+            None,
+            crate::tools::goal::GoalStatus::Active,
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_terminal_claim_triggers_state_gate_before_continuation() {
+        let (engine, _handle) = crate::core::engine::Engine::new(
+            crate::core::engine::EngineConfig::default(),
+            &crate::config::Config::default(),
+        );
+        create_host_auto_goal(&engine, "fix the smoke test");
+        let registry = goal_test_registry(engine.config.goal_state.clone());
+        let mut continuations_this_turn = 0;
+
+        let prompt = engine
+            .goal_continuation_message_if_needed(
+                Some(&registry),
+                &mut continuations_this_turn,
+                Some("已完成测试，当前无待处理任务，等待您的下一步指示。"),
+            )
+            .await
+            .expect("correction prompt");
+
+        assert!(prompt.contains("Goal State Gate Correction"));
+        assert!(prompt.contains("update_goal"));
+        assert_eq!(continuations_this_turn, 1);
+        assert_eq!(
+            engine
+                .config
+                .goal_state
+                .lock()
+                .expect("goal lock")
+                .snapshot()
+                .completion_gate_corrections,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_goal_terminal_claim_blocks_goal() {
+        let (engine, _handle) = crate::core::engine::Engine::new(
+            crate::core::engine::EngineConfig::default(),
+            &crate::config::Config::default(),
+        );
+        create_host_auto_goal(&engine, "fix the smoke test");
+        let registry = goal_test_registry(engine.config.goal_state.clone());
+        let mut continuations_this_turn = 0;
+
+        assert!(
+            engine
+                .goal_continuation_message_if_needed(
+                    Some(&registry),
+                    &mut continuations_this_turn,
+                    Some("All tests passed; waiting for your next instruction."),
+                )
+                .await
+                .is_some()
+        );
+        let second = engine
+            .goal_continuation_message_if_needed(
+                Some(&registry),
+                &mut continuations_this_turn,
+                Some("All tests passed; waiting for your next instruction."),
+            )
+            .await;
+
+        assert!(second.is_none());
+        let snapshot = engine
+            .config
+            .goal_state
+            .lock()
+            .expect("goal lock")
+            .snapshot();
+        assert_eq!(snapshot.status, "blocked");
+        assert!(
+            snapshot
+                .blocker
+                .as_deref()
+                .unwrap_or_default()
+                .contains("did not call update_goal complete/blocked")
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_blocked_claim_blocks_without_correction_loop() {
+        let (engine, _handle) = crate::core::engine::Engine::new(
+            crate::core::engine::EngineConfig::default(),
+            &crate::config::Config::default(),
+        );
+        create_host_auto_goal(&engine, "implement the private billing export");
+        let registry = goal_test_registry(engine.config.goal_state.clone());
+        let mut continuations_this_turn = 0;
+        let assistant_text = "Missing required docs/private_billing_api.md; I cannot proceed without the private API spec.";
+
+        let continuation = engine
+            .goal_continuation_message_if_needed(
+                Some(&registry),
+                &mut continuations_this_turn,
+                Some(assistant_text),
+            )
+            .await;
+
+        assert!(continuation.is_none());
+        assert_eq!(continuations_this_turn, 0);
+        let snapshot = engine
+            .config
+            .goal_state
+            .lock()
+            .expect("goal lock")
+            .snapshot();
+        assert_eq!(snapshot.status, "blocked");
+        assert!(
+            snapshot
+                .blocker
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Missing required docs/private_billing_api.md")
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_active_goal_uses_regular_continuation_prompt() {
+        let (engine, _handle) = crate::core::engine::Engine::new(
+            crate::core::engine::EngineConfig::default(),
+            &crate::config::Config::default(),
+        );
+        create_host_auto_goal(&engine, "fix the smoke test");
+        let registry = goal_test_registry(engine.config.goal_state.clone());
+        let mut continuations_this_turn = 0;
+
+        let prompt = engine
+            .goal_continuation_message_if_needed(
+                Some(&registry),
+                &mut continuations_this_turn,
+                Some("I found the failure and will continue debugging."),
+            )
+            .await
+            .expect("regular continuation prompt");
+
+        assert!(prompt.contains("Goal Continuation"));
+        assert!(!prompt.contains("Goal State Gate Correction"));
+        assert_eq!(continuations_this_turn, 1);
+    }
+
+    #[tokio::test]
+    async fn model_created_goal_does_not_auto_continue_without_host_goal() {
+        let (engine, _handle) = crate::core::engine::Engine::new(
+            crate::core::engine::EngineConfig::default(),
+            &crate::config::Config::default(),
+        );
+        {
+            let mut state = engine.config.goal_state.lock().expect("goal lock");
+            state.create("plain user message mentioned a goal".to_string(), None);
+        }
+        let registry = goal_test_registry(engine.config.goal_state.clone());
+        let mut continuations_this_turn = 0;
+
+        let continuation = engine
+            .goal_continuation_message_if_needed(
+                Some(&registry),
+                &mut continuations_this_turn,
+                Some("I will keep working on this goal."),
+            )
+            .await;
+
+        assert!(continuation.is_none());
+        assert_eq!(continuations_this_turn, 0);
+        let snapshot = engine
+            .config
+            .goal_state
+            .lock()
+            .expect("goal lock")
+            .snapshot();
+        assert!(snapshot.is_active());
+        assert!(!snapshot.should_auto_continue());
     }
 
     #[test]

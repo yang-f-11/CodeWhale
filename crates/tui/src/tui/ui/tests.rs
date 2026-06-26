@@ -1692,6 +1692,87 @@ fn create_test_app() -> App {
 }
 
 #[test]
+fn loop_tick_due_busy_or_offline_stays_internal_pending() {
+    let now = Instant::now();
+    let mut busy = create_test_app();
+    busy.start_loop_timer(Duration::from_secs(60), "check CI", now);
+    busy.is_loading = true;
+
+    assert!(!can_fire_loop_now(&busy, false));
+    assert_eq!(
+        busy.poll_loop_timer(
+            now + Duration::from_secs(60),
+            can_fire_loop_now(&busy, false)
+        ),
+        LoopTickOutcome::Pending
+    );
+    assert_eq!(busy.queued_message_count(), 0);
+    assert!(busy.pending_steers.is_empty());
+    assert!(busy.loop_timer.as_ref().expect("loop timer").pending_fire);
+
+    let mut offline = create_test_app();
+    offline.start_loop_timer(Duration::from_secs(60), "check CI", now);
+    offline.offline_mode = true;
+
+    assert!(!can_fire_loop_now(&offline, false));
+    assert_eq!(
+        offline.poll_loop_timer(
+            now + Duration::from_secs(60),
+            can_fire_loop_now(&offline, false),
+        ),
+        LoopTickOutcome::Pending
+    );
+    assert_eq!(offline.queued_message_count(), 0);
+    assert!(offline.pending_steers.is_empty());
+    assert!(
+        offline
+            .loop_timer
+            .as_ref()
+            .expect("loop timer")
+            .pending_fire
+    );
+}
+
+#[test]
+fn can_fire_loop_now_requires_idle_online_state() {
+    let app = create_test_app();
+    assert!(can_fire_loop_now(&app, false));
+    assert!(!can_fire_loop_now(&app, true));
+
+    let mut loading = create_test_app();
+    loading.is_loading = true;
+    assert!(!can_fire_loop_now(&loading, false));
+
+    let mut offline = create_test_app();
+    offline.offline_mode = true;
+    assert!(!can_fire_loop_now(&offline, false));
+
+    let mut compacting = create_test_app();
+    compacting.is_compacting = true;
+    assert!(!can_fire_loop_now(&compacting, false));
+
+    let mut purging = create_test_app();
+    purging.is_purging = true;
+    assert!(!can_fire_loop_now(&purging, false));
+}
+
+#[test]
+fn dynamic_loop_marker_is_removed_from_latest_assistant_after_parse() {
+    let mut app = create_test_app();
+    app.add_message(HistoryCell::Assistant {
+        content: "Done.\n<codewhale_loop_blocked reason=\"Need login\" />".to_string(),
+        streaming: false,
+    });
+
+    remove_loop_directive_from_latest_assistant(&mut app);
+
+    match app.history.last().expect("assistant") {
+        HistoryCell::Assistant { content, .. } => assert_eq!(content, "Done."),
+        other => panic!("expected assistant cell, got {other:?}"),
+    }
+}
+
+#[test]
 fn session_denied_cache_matches_only_approval_key() {
     let mut app = create_test_app();
     app.approval_session_denied.insert("edit_file".to_string());
@@ -3108,6 +3189,60 @@ exit 2
     assert!(
         engine.rx_op.try_recv().is_err(),
         "blocked submit must not send any engine operation"
+    );
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn loop_dispatch_blocked_by_message_submit_hook_does_not_increment_runs() {
+    let dir = TempDir::new().expect("tempdir");
+    let command = write_message_submit_hook(
+        &dir,
+        "block.sh",
+        r#"#!/bin/sh
+printf '%s\n' '{"reason":"blocked by test hook"}'
+exit 2
+"#,
+    );
+    let mut app = create_test_app();
+    configure_single_message_submit_hook(&mut app, &dir, command);
+    let mut engine = crate::core::engine::mock_engine_handle();
+    let config = Config::default();
+    let now = Instant::now();
+    app.start_loop_timer(Duration::from_secs(60), "hello", now);
+
+    assert_eq!(
+        app.poll_loop_timer(now + Duration::from_secs(60), true),
+        LoopTickOutcome::Fire("hello".to_string())
+    );
+    dispatch_user_message(
+        &mut app,
+        &config,
+        &engine.handle,
+        QueuedMessage::new("hello".to_string(), None),
+    )
+    .await
+    .expect("blocked submit is handled locally");
+    if app.is_loading || app.dispatch_started_at.is_some() {
+        app.mark_loop_dispatch_succeeded(now + Duration::from_secs(60));
+    } else {
+        let reason = app
+            .status_message
+            .clone()
+            .unwrap_or_else(|| "dispatch did not start".to_string());
+        app.mark_loop_dispatch_failed(reason);
+    }
+
+    let timer = app.loop_timer.as_ref().expect("loop timer");
+    assert_eq!(timer.run_count, 0);
+    assert!(timer.pending_fire);
+    assert_eq!(
+        timer.blocked_reason.as_deref(),
+        Some("Dispatch failed: blocked by test hook")
+    );
+    assert!(
+        engine.rx_op.try_recv().is_err(),
+        "blocked loop submit must not send any engine operation"
     );
 }
 

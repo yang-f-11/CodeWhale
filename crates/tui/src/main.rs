@@ -3746,6 +3746,15 @@ async fn run_models(config: &Config, args: ModelsArgs) -> Result<()> {
 
     let client = DeepSeekClient::new(config)?;
     let mut models = client.list_models().await?;
+    for model in crate::config::provider_models_missing_from_live_listing(config.api_provider()) {
+        if !models.iter().any(|available| available.id == *model) {
+            models.push(crate::client::AvailableModel {
+                id: (*model).to_string(),
+                owned_by: Some("OpenRouter router".to_string()),
+                created: None,
+            });
+        }
+    }
     models.sort_by(|a, b| a.id.cmp(&b.id));
 
     if args.json {

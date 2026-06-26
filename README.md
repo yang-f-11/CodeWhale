@@ -98,6 +98,13 @@ read for compatibility.
 Useful in-session commands:
 
 - `/provider` and `/model` switch the route and model mid-session.
+- `/loop <interval> <prompt>` runs one fixed session-local recurring prompt
+  timer. `/loop <prompt>` runs a dynamic loop where the agent chooses the next
+  5s-1h delay, and bare `/loop` loads `.codewhale/loop.md` or
+  `~/.codewhale/loop.md` with optional frontmatter for `mode`, delay bounds,
+  fallback delay, stop policy, and description. `/loop status` inspects it,
+  `/loop resume` continues a blocked loop, and `/loop stop` cancels it. One
+  loop is active per session and it expires after 3 days.
 - `/restore` rolls back a prior turn from side-git snapshots.
 - `/skills` loads reusable workflows from `~/.codewhale/skills/`.
 - `/config` edits runtime settings; `/statusline` shows the current route,

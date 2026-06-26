@@ -93,6 +93,7 @@ pub const DEFAULT_VOLCENGINE_BASE_URL: &str = "https://ark.cn-beijing.volces.com
 pub const DEFAULT_WANJIE_ARK_BASE_URL: &str = "https://maas-openapi.wanjiedata.com/api/v1";
 pub const DEFAULT_OPENROUTER_MODEL: &str = "deepseek/deepseek-v4-pro";
 pub const DEFAULT_OPENROUTER_FLASH_MODEL: &str = "deepseek/deepseek-v4-flash";
+pub const OPENROUTER_FUSION_MODEL: &str = "openrouter/fusion";
 pub const OPENROUTER_ARCEE_TRINITY_LARGE_THINKING_MODEL: &str = "arcee-ai/trinity-large-thinking";
 pub const OPENROUTER_GEMMA_4_31B_MODEL: &str = "google/gemma-4-31b-it";
 pub const OPENROUTER_GEMMA_4_26B_A4B_MODEL: &str = "google/gemma-4-26b-a4b-it";
@@ -116,6 +117,7 @@ pub const OPENROUTER_TENCENT_HY3_PREVIEW_MODEL: &str = "tencent/hy3-preview";
 pub const OPENROUTER_XIAOMI_MIMO_V2_5_PRO_MODEL: &str = "xiaomi/mimo-v2.5-pro";
 pub const OPENROUTER_XIAOMI_MIMO_V2_5_MODEL: &str = "xiaomi/mimo-v2.5";
 pub const RECENT_OPENROUTER_LARGE_MODELS: &[&str] = &[
+    OPENROUTER_FUSION_MODEL,
     OPENROUTER_ARCEE_TRINITY_LARGE_THINKING_MODEL,
     OPENROUTER_MINIMAX_M3_MODEL,
     OPENROUTER_XIAOMI_MIMO_V2_5_PRO_MODEL,
@@ -843,6 +845,7 @@ fn canonical_openrouter_recent_model_id(model: &str) -> Option<&'static str> {
     let normalized = model.trim().to_ascii_lowercase();
     let normalized = normalized.replace(['_', ' '], "-");
     match normalized.as_str() {
+        OPENROUTER_FUSION_MODEL | "fusion" | "openrouter-fusion" => Some(OPENROUTER_FUSION_MODEL),
         OPENROUTER_ARCEE_TRINITY_LARGE_THINKING_MODEL
         | "trinity"
         | "trinity-large-thinking"
@@ -1204,6 +1207,14 @@ pub fn model_completion_names_for_provider(provider: ApiProvider) -> Vec<&'stati
             MINIMAX_M2_1_HIGHSPEED_MODEL,
             MINIMAX_M2_MODEL,
         ],
+    }
+}
+
+#[must_use]
+pub fn provider_models_missing_from_live_listing(provider: ApiProvider) -> &'static [&'static str] {
+    match provider {
+        ApiProvider::Openrouter => &[OPENROUTER_FUSION_MODEL],
+        _ => &[],
     }
 }
 
@@ -2548,6 +2559,48 @@ impl LspConfigToml {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct OpenRouterFusionConfig {
+    pub enabled: Option<bool>,
+    pub preset: Option<String>,
+    pub analysis_models: Option<Vec<String>>,
+    pub judge_model: Option<String>,
+    pub max_tool_calls: Option<u8>,
+}
+
+impl OpenRouterFusionConfig {
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    #[must_use]
+    pub fn disabled() -> Self {
+        Self {
+            enabled: Some(false),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn preset(preset: impl Into<String>) -> Self {
+        Self {
+            enabled: Some(true),
+            preset: Some(preset.into()),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn with_panel(models: Vec<String>) -> Self {
+        Self {
+            enabled: Some(true),
+            analysis_models: Some(models),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProviderConfig {
     #[serde(alias = "apiKey")]
@@ -2564,6 +2617,7 @@ pub struct ProviderConfig {
     pub http_headers: Option<HashMap<String, String>>,
     #[serde(alias = "pathSuffix")]
     pub path_suffix: Option<String>,
+    pub fusion: Option<OpenRouterFusionConfig>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2816,6 +2870,12 @@ impl Config {
             && key.trim().is_empty()
         {
             anyhow::bail!("api_key cannot be empty string");
+        }
+        if let Some(fusion) = self
+            .provider_config_for(ApiProvider::Openrouter)
+            .and_then(|provider| provider.fusion.as_ref())
+        {
+            validate_openrouter_fusion_config(fusion)?;
         }
         if let Some(features) = &self.features {
             for key in features.entries.keys() {
@@ -5523,7 +5583,54 @@ fn merge_provider_config(base: ProviderConfig, override_cfg: ProviderConfig) -> 
             .or(base.insecure_skip_tls_verify),
         http_headers: override_cfg.http_headers.or(base.http_headers),
         path_suffix: override_cfg.path_suffix.or(base.path_suffix),
+        fusion: merge_openrouter_fusion_config(base.fusion, override_cfg.fusion),
     }
+}
+
+fn merge_openrouter_fusion_config(
+    base: Option<OpenRouterFusionConfig>,
+    override_cfg: Option<OpenRouterFusionConfig>,
+) -> Option<OpenRouterFusionConfig> {
+    match (base, override_cfg) {
+        (None, None) => None,
+        (Some(config), None) | (None, Some(config)) => Some(config),
+        (Some(base), Some(override_cfg)) => Some(OpenRouterFusionConfig {
+            enabled: override_cfg.enabled.or(base.enabled),
+            preset: override_cfg.preset.or(base.preset),
+            analysis_models: override_cfg.analysis_models.or(base.analysis_models),
+            judge_model: override_cfg.judge_model.or(base.judge_model),
+            max_tool_calls: override_cfg.max_tool_calls.or(base.max_tool_calls),
+        }),
+    }
+}
+
+fn validate_openrouter_fusion_config(config: &OpenRouterFusionConfig) -> Result<()> {
+    if let Some(preset) = config.preset.as_deref()
+        && preset.trim().is_empty()
+    {
+        anyhow::bail!("providers.openrouter.fusion.preset cannot be empty");
+    }
+    if let Some(models) = config.analysis_models.as_ref() {
+        if models.is_empty() || models.len() > 8 {
+            anyhow::bail!("providers.openrouter.fusion.analysis_models must contain 1 to 8 models");
+        }
+        if models.iter().any(|model| model.trim().is_empty()) {
+            anyhow::bail!(
+                "providers.openrouter.fusion.analysis_models cannot contain empty models"
+            );
+        }
+    }
+    if let Some(model) = config.judge_model.as_deref()
+        && model.trim().is_empty()
+    {
+        anyhow::bail!("providers.openrouter.fusion.judge_model cannot be empty");
+    }
+    if let Some(max_tool_calls) = config.max_tool_calls
+        && !(1..=16).contains(&max_tool_calls)
+    {
+        anyhow::bail!("providers.openrouter.fusion.max_tool_calls must be between 1 and 16");
+    }
+    Ok(())
 }
 
 fn merge_providers(

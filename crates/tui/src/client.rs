@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::config::{ApiProvider, Config, RetryPolicy, wire_model_for_provider};
+use crate::config::{
+    ApiProvider, Config, OpenRouterFusionConfig, RetryPolicy, wire_model_for_provider,
+};
 use crate::llm_client::{
     LlmClient, LlmError, RetryConfig as LlmRetryConfig, extract_retry_after,
     sanitize_http_error_body, with_retry,
@@ -161,6 +163,7 @@ pub struct DeepSeekClient {
     connection_health: Arc<AsyncMutex<ConnectionHealth>>,
     rate_limiter: Arc<AsyncMutex<TokenBucket>>,
     path_suffix: Option<String>,
+    pub(super) openrouter_fusion: Option<OpenRouterFusionConfig>,
     pub(super) stream_idle_timeout: Duration,
 }
 
@@ -329,6 +332,7 @@ impl Clone for DeepSeekClient {
             connection_health: self.connection_health.clone(),
             rate_limiter: self.rate_limiter.clone(),
             path_suffix: self.path_suffix.clone(),
+            openrouter_fusion: self.openrouter_fusion.clone(),
             stream_idle_timeout: self.stream_idle_timeout,
         }
     }
@@ -648,6 +652,14 @@ impl DeepSeekClient {
         let path_suffix = config
             .provider_config_for(api_provider)
             .and_then(|p| p.path_suffix.clone());
+        let openrouter_fusion = if api_provider == ApiProvider::Openrouter {
+            config
+                .provider_config_for(ApiProvider::Openrouter)
+                .and_then(|provider| provider.fusion.clone())
+                .filter(OpenRouterFusionConfig::enabled)
+        } else {
+            None
+        };
 
         logging::info(format!("API provider: {}", api_provider.as_str()));
         logging::info(format!(
@@ -691,6 +703,7 @@ impl DeepSeekClient {
             connection_health: Arc::new(AsyncMutex::new(ConnectionHealth::default())),
             rate_limiter: Arc::new(AsyncMutex::new(TokenBucket::from_env())),
             path_suffix,
+            openrouter_fusion,
             stream_idle_timeout,
         })
     }

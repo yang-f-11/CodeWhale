@@ -362,8 +362,9 @@ max_subagents = 10 # optional (1-20)
 [providers.openrouter]
 # api_key = "YOUR_OPENROUTER_API_KEY"
 # base_url = "https://openrouter.ai/api/v1"
-# model = "deepseek/deepseek-v4-pro"
-# Recent large model IDs also accepted here include arcee-ai/trinity-large-thinking,
+# model = "deepseek/deepseek-v4-pro" # or "openrouter/fusion" for Fusion Router
+# Recent large model IDs also accepted here include openrouter/fusion,
+# arcee-ai/trinity-large-thinking,
 # minimax/minimax-m3, minimax/minimax-2.7, xiaomi/mimo-v2.5-pro, qwen/qwen3.6-flash,
 # qwen/qwen3.6-35b-a3b, qwen/qwen3.6-max-preview, qwen/qwen3.6-27b, qwen/qwen3.6-plus,
 # qwen/qwen3.7-max, google/gemma-4-31b-it, z-ai/glm-5.1, z-ai/glm-5.2,

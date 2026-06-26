@@ -2,7 +2,9 @@
 //! network inspection.
 
 mod attachment;
+mod fusion;
 mod jobs;
+mod loop_timer;
 mod mcp;
 mod network;
 mod task;
@@ -18,6 +20,8 @@ impl CommandGroup for UtilityCommands {
     fn commands(&self) -> Vec<Box<dyn Command>> {
         vec![
             Box::new(FunctionCommand::new(&ATTACH_INFO, run_attach)),
+            Box::new(FunctionCommand::new(&FUSION_INFO, run_fusion)),
+            Box::new(FunctionCommand::new(&LOOP_INFO, run_loop)),
             Box::new(FunctionCommand::new(&TASK_INFO, run_task)),
             Box::new(FunctionCommand::new(&JOBS_INFO, run_jobs)),
             Box::new(FunctionCommand::new(&MCP_INFO, run_mcp)),
@@ -32,6 +36,18 @@ static ATTACH_INFO: CommandInfo = CommandInfo {
     aliases: &["image", "media", "fujian"],
     usage: "/attach <path>",
     description_id: MessageId::CmdAttachDescription,
+};
+static FUSION_INFO: CommandInfo = CommandInfo {
+    name: "fusion",
+    aliases: &[],
+    usage: "/fusion [high|budget|panel <models...>|judge <model>|off|clear|status]",
+    description_id: MessageId::CmdModelDescription,
+};
+static LOOP_INFO: CommandInfo = CommandInfo {
+    name: "loop",
+    aliases: &[],
+    usage: "/loop [<interval>] <prompt> | /loop | /loop status | /loop resume | /loop stop",
+    description_id: MessageId::CmdLoopDescription,
 };
 static TASK_INFO: CommandInfo = CommandInfo {
     name: "task",
@@ -71,6 +87,12 @@ fn run_registered(app: &mut App, name: &str, arg: Option<&str>) -> CommandResult
 fn run_attach(app: &mut App, arg: Option<&str>) -> CommandResult {
     run_registered(app, "attach", arg)
 }
+fn run_fusion(app: &mut App, arg: Option<&str>) -> CommandResult {
+    run_registered(app, "fusion", arg)
+}
+fn run_loop(app: &mut App, arg: Option<&str>) -> CommandResult {
+    run_registered(app, "loop", arg)
+}
 fn run_task(app: &mut App, arg: Option<&str>) -> CommandResult {
     run_registered(app, "task", arg)
 }
@@ -94,6 +116,8 @@ pub(in crate::commands) fn dispatch(
 ) -> Option<CommandResult> {
     let result = match command {
         "attach" | "image" | "media" | "fujian" => attachment::attach(app, arg),
+        "fusion" => fusion::fusion(app, arg),
+        "loop" => loop_timer::loop_timer(app, arg),
         "task" | "tasks" => task::task(app, arg),
         "jobs" | "job" | "zuoye" => jobs::jobs(app, arg),
         "mcp" => mcp::mcp(app, arg),

@@ -310,6 +310,7 @@ pub enum MessageId {
     CmdInitDescription,
     CmdJobsDescription,
     CmdLinksDescription,
+    CmdLoopDescription,
     CmdLoadDescription,
     CmdLogoutDescription,
     CmdMcpDescription,
@@ -750,6 +751,7 @@ pub const ALL_MESSAGE_IDS: &[MessageId] = &[
     MessageId::CmdInitDescription,
     MessageId::CmdJobsDescription,
     MessageId::CmdLinksDescription,
+    MessageId::CmdLoopDescription,
     MessageId::CmdLoadDescription,
     MessageId::CmdLogoutDescription,
     MessageId::CmdMcpDescription,
@@ -1394,6 +1396,7 @@ fn english(id: MessageId) -> &'static str {
         MessageId::CmdShareDescription => "Export current session as a shareable web URL",
         MessageId::CmdJobsDescription => "Inspect and control background Bash jobs",
         MessageId::CmdLinksDescription => "Show DeepSeek dashboard and docs links",
+        MessageId::CmdLoopDescription => "Run a session-local recurring prompt timer",
         MessageId::CmdLoadDescription => "Load session from file",
         MessageId::CmdLogoutDescription => "Clear API key and return to setup",
         MessageId::CmdMcpDescription => "Open or manage MCP servers",
@@ -2008,6 +2011,7 @@ fn vietnamese(id: MessageId) -> Option<&'static str> {
         MessageId::CmdLinksDescription => {
             "Hiển thị các liên kết đến bảng điều khiển và tài liệu của DeepSeek"
         }
+        MessageId::CmdLoopDescription => "Run a session-local recurring prompt timer",
         MessageId::CmdLoadDescription => "Tải phiên làm việc từ tệp",
         MessageId::CmdLogoutDescription => "Xóa khóa API và quay lại bước thiết lập",
         MessageId::CmdMcpDescription => "Mở hoặc quản lý các máy chủ MCP",
@@ -2816,6 +2820,7 @@ fn japanese(id: MessageId) -> Option<&'static str> {
         MessageId::CmdShareDescription => "現在のセッションを共有可能な Web URL としてエクスポート",
         MessageId::CmdJobsDescription => "バックグラウンドのシェルジョブを確認・制御",
         MessageId::CmdLinksDescription => "DeepSeek ダッシュボードとドキュメントへのリンクを表示",
+        MessageId::CmdLoopDescription => "Run a session-local recurring prompt timer",
         MessageId::CmdLoadDescription => "ファイルからセッションを読み込み",
         MessageId::CmdLogoutDescription => "API キーを消去してセットアップに戻る",
         MessageId::CmdMcpDescription => "MCP サーバを開く・管理する",
@@ -3401,6 +3406,7 @@ fn chinese_simplified(id: MessageId) -> Option<&'static str> {
         MessageId::CmdShareDescription => "将当前会话导出为可共享的 Web URL",
         MessageId::CmdJobsDescription => "查看并管理后台 shell 作业",
         MessageId::CmdLinksDescription => "显示 DeepSeek 控制台与文档链接",
+        MessageId::CmdLoopDescription => "运行当前会话内的循环提示定时器",
         MessageId::CmdLoadDescription => "从文件加载会话",
         MessageId::CmdLogoutDescription => "清除 API 密钥并返回设置",
         MessageId::CmdMcpDescription => "打开或管理 MCP 服务器",
@@ -3946,6 +3952,7 @@ fn portuguese_brazil(id: MessageId) -> Option<&'static str> {
         MessageId::CmdShareDescription => "Exportar a sessão atual como uma URL web compartilhável",
         MessageId::CmdJobsDescription => "Inspecionar e controlar jobs de shell em segundo plano",
         MessageId::CmdLinksDescription => "Exibir links do painel e da documentação do DeepSeek",
+        MessageId::CmdLoopDescription => "Run a session-local recurring prompt timer",
         MessageId::CmdLoadDescription => "Carregar a sessão de um arquivo",
         MessageId::CmdLogoutDescription => "Limpar a chave de API e voltar à configuração",
         MessageId::CmdMcpDescription => "Abrir ou gerenciar servidores MCP",
@@ -4573,6 +4580,7 @@ fn spanish_latin_america(id: MessageId) -> Option<&'static str> {
             "Inspeccionar y controlar trabajos de shell en segundo plano"
         }
         MessageId::CmdLinksDescription => "Mostrar enlaces del panel y documentación de DeepSeek",
+        MessageId::CmdLoopDescription => "Run a session-local recurring prompt timer",
         MessageId::CmdLoadDescription => "Cargar la sesión desde un archivo",
         MessageId::CmdLogoutDescription => "Limpiar la clave de API y volver a la configuración",
         MessageId::CmdMcpDescription => "Abrir o gestionar servidores MCP",

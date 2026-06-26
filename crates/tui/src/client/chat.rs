@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout as tokio_timeout;
 
-use crate::config::wire_model_for_provider;
+use crate::config::{OpenRouterFusionConfig, wire_model_for_provider};
 
 /// Default timeout for the initial streaming response headers.
 ///
@@ -69,6 +69,46 @@ fn apply_provider_token_limit(body: &mut Value, provider: ApiProvider, max_token
         object.remove("max_tokens");
     }
     body["max_completion_tokens"] = json!(max_tokens);
+}
+
+pub(crate) fn openrouter_fusion_plugin_json(config: &OpenRouterFusionConfig) -> Value {
+    let mut plugin = serde_json::Map::new();
+    plugin.insert("id".to_string(), json!("fusion"));
+    if let Some(preset) = config.preset.as_deref().map(str::trim)
+        && !preset.is_empty()
+    {
+        plugin.insert("preset".to_string(), json!(preset));
+    }
+    if let Some(models) = config.analysis_models.as_ref() {
+        let models = models
+            .iter()
+            .map(|model| model.trim())
+            .filter(|model| !model.is_empty())
+            .collect::<Vec<_>>();
+        if !models.is_empty() {
+            plugin.insert("analysis_models".to_string(), json!(models));
+        }
+    }
+    if let Some(model) = config.judge_model.as_deref().map(str::trim)
+        && !model.is_empty()
+    {
+        plugin.insert("model".to_string(), json!(model));
+    }
+    if let Some(max_tool_calls) = config.max_tool_calls {
+        plugin.insert("max_tool_calls".to_string(), json!(max_tool_calls));
+    }
+    Value::Object(plugin)
+}
+
+fn apply_openrouter_fusion_plugin(body: &mut Value, fusion: Option<&OpenRouterFusionConfig>) {
+    let Some(fusion) = fusion.filter(|config| config.enabled()) else {
+        return;
+    };
+    let plugin = openrouter_fusion_plugin_json(fusion);
+    match body.get_mut("plugins").and_then(Value::as_array_mut) {
+        Some(plugins) => plugins.push(plugin),
+        None => body["plugins"] = json!([plugin]),
+    }
 }
 
 fn mirror_minimax_reasoning_details_for_messages(messages: &mut [Value]) {
@@ -159,6 +199,9 @@ impl DeepSeekClient {
             self.api_provider,
         );
         mirror_minimax_reasoning_details_for_body(&mut body, self.api_provider);
+        if self.api_provider == ApiProvider::Openrouter {
+            apply_openrouter_fusion_plugin(&mut body, self.openrouter_fusion.as_ref());
+        }
 
         let response_cache_key = if cacheable {
             let wire_body =
@@ -298,6 +341,9 @@ impl DeepSeekClient {
             self.api_provider,
         );
         mirror_minimax_reasoning_details_for_body(&mut body, self.api_provider);
+        if self.api_provider == ApiProvider::Openrouter {
+            apply_openrouter_fusion_plugin(&mut body, self.openrouter_fusion.as_ref());
+        }
 
         let url = api_url_with_suffix(
             &self.base_url,
@@ -3968,11 +4014,12 @@ mod alias_thinking_detection_tests {
     //! turn. See upstream API docs:
     //! https://api-docs.deepseek.com/guides/thinking_mode
     use super::{
-        apply_provider_token_limit, is_reasoning_model_for_stream,
-        provider_accepts_reasoning_content, requires_reasoning_content,
-        should_replay_reasoning_content, should_replay_reasoning_content_for_provider,
+        apply_openrouter_fusion_plugin, apply_provider_token_limit, is_reasoning_model_for_stream,
+        openrouter_fusion_plugin_json, provider_accepts_reasoning_content,
+        requires_reasoning_content, should_replay_reasoning_content,
+        should_replay_reasoning_content_for_provider,
     };
-    use crate::config::ApiProvider;
+    use crate::config::{ApiProvider, OpenRouterFusionConfig};
     use serde_json::json;
 
     #[test]
@@ -4206,6 +4253,47 @@ mod alias_thinking_detection_tests {
                 "{model} should stream reasoning as thinking on OpenRouter"
             );
         }
+    }
+
+    #[test]
+    fn openrouter_fusion_plugin_json_uses_plugins_shape() {
+        let config = OpenRouterFusionConfig {
+            enabled: Some(true),
+            preset: Some("general-high".to_string()),
+            analysis_models: Some(vec![
+                "openai/gpt-5".to_string(),
+                "anthropic/claude-sonnet-4.5".to_string(),
+            ]),
+            judge_model: Some("openai/gpt-5".to_string()),
+            max_tool_calls: Some(3),
+        };
+
+        let plugin = openrouter_fusion_plugin_json(&config);
+        assert_eq!(plugin["id"], "fusion");
+        assert_eq!(plugin["preset"], "general-high");
+        assert_eq!(plugin["model"], "openai/gpt-5");
+        assert_eq!(plugin["max_tool_calls"], 3);
+        assert_eq!(
+            plugin["analysis_models"],
+            json!(["openai/gpt-5", "anthropic/claude-sonnet-4.5"])
+        );
+    }
+
+    #[test]
+    fn openrouter_fusion_plugin_appends_to_plugins_without_tools() {
+        let config = OpenRouterFusionConfig::preset("general-budget");
+        let mut body = json!({
+            "model": "openrouter/fusion",
+            "messages": [],
+            "tools": [{"type": "function"}],
+            "tool_choice": "auto"
+        });
+
+        apply_openrouter_fusion_plugin(&mut body, Some(&config));
+        assert_eq!(body["plugins"][0]["id"], "fusion");
+        assert_eq!(body["plugins"][0]["preset"], "general-budget");
+        assert!(body.get("tools").is_some());
+        assert_eq!(body["tool_choice"], "auto");
     }
 
     #[test]

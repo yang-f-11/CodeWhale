@@ -15,7 +15,8 @@ use crate::artifacts::ArtifactRecord;
 use crate::client::{CacheWarmupKey, PromptInspection};
 use crate::compaction::CompactionConfig;
 use crate::config::{
-    ApiProvider, Config, DEFAULT_TEXT_MODEL, SavedCredential, has_api_key, save_api_key,
+    ApiProvider, Config, DEFAULT_TEXT_MODEL, OpenRouterFusionConfig, SavedCredential, has_api_key,
+    save_api_key,
 };
 use crate::config_ui::ConfigUiMode;
 use crate::hooks::{HookContext, HookEvent, HookExecutor, HookResult};
@@ -1451,6 +1452,11 @@ pub struct App {
     /// Updated by `/provider` switches so the UI/commands can read the
     /// active backend without re-deriving it from the live config.
     pub api_provider: ApiProvider,
+    /// Baseline OpenRouter Fusion config loaded at startup. `/fusion clear`
+    /// returns the session to this value instead of writing config files.
+    pub openrouter_fusion_base: Option<OpenRouterFusionConfig>,
+    /// Session-local `/fusion` override. `None` means use config default.
+    pub openrouter_fusion_override: Option<OpenRouterFusionOverride>,
     /// Primary provider plus configured fallback providers for this session.
     pub provider_chain: Option<ProviderChain>,
     /// Human-readable description of the last provider fallback event.
@@ -1789,6 +1795,9 @@ pub struct App {
     pub pending_tool_uses: Vec<(String, String, Value)>,
     /// User messages queued while a turn is running
     pub queued_messages: VecDeque<QueuedMessage>,
+    /// Session-local `/loop` timer. This is intentionally not persisted; use
+    /// durable automations for work that should survive TUI exit.
+    pub loop_timer: Option<LoopTimerState>,
     /// Draft queued message being edited
     pub queued_draft: Option<QueuedMessage>,
     /// Legacy pending-steer bucket retained for session compatibility. New
@@ -1955,6 +1964,144 @@ pub enum SubmitDisposition {
     QueueFollowUp,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpenRouterFusionOverride {
+    Disabled,
+    Enabled(OpenRouterFusionConfig),
+}
+
+/// Session-local recurring prompt timer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoopTimerState {
+    pub prompt: String,
+    pub prompt_source: LoopPromptSource,
+    pub schedule_mode: LoopScheduleMode,
+    pub config: LoopTimerConfig,
+    pub interval: Duration,
+    pub next_fire_at: Instant,
+    pub pending_fire: bool,
+    pub blocked_reason: Option<String>,
+    pub last_outcome: Option<LoopRunOutcome>,
+    pub last_reason: Option<String>,
+    pub run_count: u64,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+    pub last_dynamic_delay: Option<Duration>,
+    pub next_delay_reason: Option<String>,
+    pub awaiting_dynamic_delay: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopScheduleMode {
+    Fixed,
+    Dynamic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopStopPolicy {
+    Manual,
+    Agent,
+}
+
+impl LoopStopPolicy {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopRunOutcome {
+    Next,
+    Stop,
+    Blocked,
+    Fallback,
+}
+
+impl LoopRunOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Stop => "stop",
+            Self::Blocked => "blocked",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopTimerConfig {
+    pub mode: LoopScheduleMode,
+    pub interval: Option<Duration>,
+    pub min_delay: Duration,
+    pub max_delay: Duration,
+    pub fallback_delay: Option<Duration>,
+    pub stop_policy: LoopStopPolicy,
+    pub description: Option<String>,
+}
+
+impl LoopTimerConfig {
+    pub fn dynamic_default() -> Self {
+        Self {
+            mode: LoopScheduleMode::Dynamic,
+            interval: None,
+            min_delay: App::LOOP_MIN_INTERVAL,
+            max_delay: App::LOOP_DYNAMIC_MAX_DELAY,
+            fallback_delay: None,
+            stop_policy: LoopStopPolicy::Manual,
+            description: None,
+        }
+    }
+
+    pub fn fixed_default(interval: Duration) -> Self {
+        Self {
+            mode: LoopScheduleMode::Fixed,
+            interval: Some(interval),
+            ..Self::dynamic_default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopPromptSource {
+    Command,
+    ProjectLoopMd(PathBuf),
+    UserLoopMd(PathBuf),
+}
+
+/// Outcome from ticking the session-local loop timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopTickOutcome {
+    None,
+    Pending,
+    Fire(String),
+    Expired(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopPromptDocument {
+    pub prompt: String,
+    pub config: LoopTimerConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopDirective {
+    Next { delay: Duration, reason: String },
+    Stop { reason: String },
+    Blocked { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DynamicLoopCompletion {
+    Scheduled { delay: Duration, reason: String },
+    FallbackScheduled { delay: Duration, reason: String },
+    Stopped { reason: String, run_count: u64 },
+    Blocked { reason: String },
+    Ignored,
+}
+
 /// Detailed tool payload attached to a history cell.
 #[derive(Debug, Clone)]
 pub struct ToolDetailRecord {
@@ -2001,6 +2148,296 @@ impl QueuedMessage {
             )
         } else {
             self.display.clone()
+        }
+    }
+}
+
+pub(crate) fn format_loop_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs == 0 {
+        return "0s".to_string();
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+    const HOUR: u64 = 60 * 60;
+    const MINUTE: u64 = 60;
+
+    if secs.is_multiple_of(DAY) {
+        format!("{}d", secs / DAY)
+    } else if secs.is_multiple_of(HOUR) {
+        format!("{}h", secs / HOUR)
+    } else if secs.is_multiple_of(MINUTE) {
+        format!("{}m", secs / MINUTE)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub(crate) fn summarize_loop_prompt(prompt: &str) -> String {
+    const LIMIT: usize = 96;
+    let trimmed = prompt.trim();
+    let mut chars = trimmed.chars();
+    let summary: String = chars.by_ref().take(LIMIT).collect();
+    if chars.next().is_some() {
+        format!("{summary}...")
+    } else {
+        summary
+    }
+}
+
+fn read_loop_md_document(path: &Path) -> Result<LoopPromptDocument, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
+    if metadata.len() > App::LOOP_MD_MAX_BYTES {
+        return Err(format!(
+            "{} is too large for /loop (max 25KB)",
+            path.display()
+        ));
+    }
+
+    let content = std::fs::read_to_string(path)
+        .map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
+    parse_loop_prompt_document(&content).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+pub(crate) fn parse_loop_prompt_document(content: &str) -> Result<LoopPromptDocument, String> {
+    let (frontmatter, body) = split_loop_frontmatter(content)?;
+    let config = if let Some(frontmatter) = frontmatter {
+        parse_loop_frontmatter(frontmatter)?
+    } else {
+        LoopTimerConfig::dynamic_default()
+    };
+
+    let prompt = body.trim();
+    if prompt.is_empty() {
+        return Err("loop.md prompt body is empty.".to_string());
+    }
+    Ok(LoopPromptDocument {
+        prompt: prompt.to_string(),
+        config,
+    })
+}
+
+fn split_loop_frontmatter(content: &str) -> Result<(Option<&str>, &str), String> {
+    let trimmed_start = content.trim_start_matches(['\u{feff}', '\n', '\r']);
+    if !trimmed_start.starts_with("---") {
+        return Ok((None, content));
+    }
+    let after_open = &trimmed_start[3..];
+    let after_open = after_open
+        .strip_prefix("\r\n")
+        .or_else(|| after_open.strip_prefix('\n'))
+        .ok_or_else(|| "frontmatter opening --- must be on its own line.".to_string())?;
+    let Some(close_start) = after_open.find("\n---") else {
+        return Err("frontmatter is missing closing ---.".to_string());
+    };
+    let frontmatter = &after_open[..close_start];
+    let close = &after_open[close_start + 1..];
+    let body = close
+        .strip_prefix("---\r\n")
+        .or_else(|| close.strip_prefix("---\n"))
+        .or_else(|| close.strip_prefix("---"))
+        .ok_or_else(|| "frontmatter closing --- must be on its own line.".to_string())?;
+    Ok((Some(frontmatter), body))
+}
+
+fn parse_loop_frontmatter(frontmatter: &str) -> Result<LoopTimerConfig, String> {
+    let mut config = LoopTimerConfig::dynamic_default();
+    for (line_index, raw_line) in frontmatter.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(format!(
+                "frontmatter line {} must use key: value",
+                line_index + 1
+            ));
+        };
+        let key = key.trim();
+        let value = trim_frontmatter_value(value.trim());
+        match key {
+            "mode" => {
+                config.mode = match value {
+                    "fixed" => LoopScheduleMode::Fixed,
+                    "dynamic" => LoopScheduleMode::Dynamic,
+                    _ => return Err("mode must be fixed or dynamic.".to_string()),
+                };
+            }
+            "interval" => {
+                config.interval = Some(parse_loop_duration_value(value, true)?);
+            }
+            "min-delay" => {
+                config.min_delay = parse_loop_duration_value(value, false)?;
+            }
+            "max-delay" => {
+                config.max_delay = parse_loop_duration_value(value, false)?;
+            }
+            "fallback-delay" => {
+                config.fallback_delay = Some(parse_loop_duration_value(value, false)?);
+            }
+            "stop-policy" => {
+                config.stop_policy = match value {
+                    "manual" => LoopStopPolicy::Manual,
+                    "agent" => LoopStopPolicy::Agent,
+                    _ => return Err("stop-policy must be manual or agent.".to_string()),
+                };
+            }
+            "description" => {
+                config.description = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                };
+            }
+            _ => return Err(format!("unknown loop frontmatter field: {key}")),
+        }
+    }
+
+    if config.min_delay > config.max_delay {
+        return Err("min-delay must be less than or equal to max-delay.".to_string());
+    }
+    if let Some(fallback_delay) = config.fallback_delay
+        && (fallback_delay < config.min_delay || fallback_delay > config.max_delay)
+    {
+        return Err("fallback-delay must be within min-delay and max-delay.".to_string());
+    }
+    Ok(config)
+}
+
+fn trim_frontmatter_value(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|inner| inner.strip_suffix('\''))
+        })
+        .unwrap_or(value)
+        .trim()
+}
+
+fn parse_loop_duration_value(raw: &str, allow_days: bool) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 {
+        return Err("use an integer followed by s, m, h, or d.".to_string());
+    }
+
+    let (number, unit) = trimmed.split_at(trimmed.len() - 1);
+    let value = number.parse::<u64>().map_err(|_| {
+        if number.contains('.') {
+            "fractional values are not supported.".to_string()
+        } else {
+            "use an integer followed by s, m, h, or d.".to_string()
+        }
+    })?;
+    if value == 0 {
+        return Err("minimum is 5s.".to_string());
+    }
+
+    let multiplier = match unit {
+        "s" | "S" => 1,
+        "m" | "M" => 60,
+        "h" | "H" => 60 * 60,
+        "d" | "D" if allow_days => 24 * 60 * 60,
+        "d" | "D" => return Err("dynamic loop delay unit must be s, m, or h.".to_string()),
+        _ => return Err("use an integer followed by s, m, h, or d.".to_string()),
+    };
+    let seconds = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| "duration is too large.".to_string())?;
+    let duration = Duration::from_secs(seconds);
+    if duration < App::LOOP_MIN_INTERVAL {
+        return Err("minimum is 5s.".to_string());
+    }
+    if allow_days && duration >= App::LOOP_EXPIRATION {
+        return Err("loop interval must be shorter than 3d.".to_string());
+    }
+    if !allow_days && duration > App::LOOP_DYNAMIC_MAX_DELAY {
+        return Err("dynamic loop delay must be 1h or less.".to_string());
+    }
+    Ok(duration)
+}
+
+pub(crate) fn parse_loop_directive(
+    text: &str,
+    config: &LoopTimerConfig,
+) -> Result<Option<LoopDirective>, String> {
+    let mut matches = Vec::new();
+    for tag in [
+        "<codewhale_loop_next",
+        "<codewhale_loop_stop",
+        "<codewhale_loop_blocked",
+    ] {
+        matches.extend(text.match_indices(tag).map(|(index, _)| index));
+    }
+    matches.sort_unstable();
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() > 1 {
+        return Err("Dynamic loop provided multiple directives.".to_string());
+    }
+
+    let start = matches[0];
+    let Some(relative_end) = text[start..].find("/>") else {
+        return Err("Dynamic loop directive must be self-closing.".to_string());
+    };
+    let marker = &text[start..start + relative_end + 2];
+    let reason = marker_attribute(marker, "reason")
+        .ok_or_else(|| "Dynamic loop directive is missing reason.".to_string())?
+        .trim()
+        .to_string();
+    if reason.is_empty() {
+        return Err("Dynamic loop directive reason cannot be empty.".to_string());
+    }
+
+    if marker.starts_with("<codewhale_loop_next") {
+        let delay_raw = marker_attribute(marker, "delay")
+            .ok_or_else(|| "Dynamic loop next directive is missing delay.".to_string())?;
+        let delay =
+            parse_loop_duration_value(&delay_raw, false).map_err(invalid_dynamic_loop_delay)?;
+        if delay < config.min_delay || delay > config.max_delay {
+            return Err(format!(
+                "{}\nUse: <codewhale_loop_next delay=\"{}\" reason=\"...\" />",
+                format!(
+                    "Invalid dynamic delay: delay must be between {} and {}.",
+                    format_loop_duration(config.min_delay),
+                    format_loop_duration(config.max_delay)
+                ),
+                format_loop_duration(config.min_delay),
+            ));
+        }
+        Ok(Some(LoopDirective::Next { delay, reason }))
+    } else if marker.starts_with("<codewhale_loop_stop") {
+        Ok(Some(LoopDirective::Stop { reason }))
+    } else if marker.starts_with("<codewhale_loop_blocked") {
+        Ok(Some(LoopDirective::Blocked { reason }))
+    } else {
+        Err("Unknown dynamic loop directive.".to_string())
+    }
+}
+
+fn invalid_dynamic_loop_delay(reason: String) -> String {
+    format!(
+        "Invalid dynamic delay: {reason}\nUse: <codewhale_loop_next delay=\"5s\" reason=\"...\" />"
+    )
+}
+
+fn marker_attribute(marker: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = marker.find(&needle)? + needle.len();
+    let end = marker[start..].find('"')?;
+    Some(marker[start..start + end].to_string())
+}
+
+impl LoopPromptSource {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Command => "command".to_string(),
+            Self::ProjectLoopMd(path) => format!("project loop.md ({})", path.display()),
+            Self::UserLoopMd(path) => format!("user loop.md ({})", path.display()),
         }
     }
 }
@@ -2142,6 +2579,9 @@ impl App {
         let mut effective_auth_config = config.clone();
         effective_auth_config.provider = Some(provider.as_str().to_string());
         let model_ids_passthrough = effective_auth_config.model_ids_pass_through();
+        let openrouter_fusion_base = config
+            .provider_config_for(ApiProvider::Openrouter)
+            .and_then(|provider| provider.fusion.clone());
         let provider_chain = provider
             .kind()
             .map(|kind| ProviderChain::new(kind, &config.fallback_providers))
@@ -2365,6 +2805,8 @@ impl App {
             auto_model,
             last_effective_model: None,
             api_provider: provider,
+            openrouter_fusion_base,
+            openrouter_fusion_override: None,
             provider_chain,
             last_fallback_reason: None,
             model_ids_passthrough,
@@ -2520,6 +2962,7 @@ impl App {
             last_reasoning: None,
             pending_tool_uses: Vec::new(),
             queued_messages: VecDeque::new(),
+            loop_timer: None,
             queued_draft: None,
             pending_steers: VecDeque::new(),
             rejected_steers: VecDeque::new(),
@@ -5158,6 +5601,480 @@ impl App {
         self.queued_messages.len()
     }
 
+    pub const LOOP_MIN_INTERVAL: Duration = Duration::from_secs(5);
+    pub const LOOP_EXPIRATION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+    pub const LOOP_DYNAMIC_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
+    pub const LOOP_MD_MAX_BYTES: u64 = 25 * 1024;
+
+    #[allow(dead_code)]
+    pub fn start_loop_timer(
+        &mut self,
+        interval: Duration,
+        prompt: impl Into<String>,
+        now: Instant,
+    ) -> String {
+        self.start_fixed_loop_timer(interval, LoopPromptSource::Command, prompt, now)
+    }
+
+    pub fn start_fixed_loop_timer(
+        &mut self,
+        interval: Duration,
+        prompt_source: LoopPromptSource,
+        prompt: impl Into<String>,
+        now: Instant,
+    ) -> String {
+        self.start_fixed_loop_timer_with_config(
+            interval,
+            prompt_source,
+            prompt,
+            LoopTimerConfig::fixed_default(interval),
+            now,
+        )
+    }
+
+    pub fn start_fixed_loop_timer_with_config(
+        &mut self,
+        interval: Duration,
+        prompt_source: LoopPromptSource,
+        prompt: impl Into<String>,
+        mut config: LoopTimerConfig,
+        now: Instant,
+    ) -> String {
+        let prompt = prompt.into();
+        let replaced = self.loop_timer.is_some();
+        config.mode = LoopScheduleMode::Fixed;
+        config.interval = Some(interval);
+        self.loop_timer = Some(LoopTimerState {
+            prompt: prompt.clone(),
+            prompt_source,
+            schedule_mode: LoopScheduleMode::Fixed,
+            config,
+            interval,
+            next_fire_at: now + interval,
+            pending_fire: false,
+            blocked_reason: None,
+            last_outcome: None,
+            last_reason: None,
+            run_count: 0,
+            created_at: now,
+            expires_at: now + Self::LOOP_EXPIRATION,
+            last_dynamic_delay: None,
+            next_delay_reason: None,
+            awaiting_dynamic_delay: false,
+        });
+        self.needs_redraw = true;
+
+        let verb = if replaced { "Replaced" } else { "Started" };
+        format!(
+            "{verb} loop: every {} — {}",
+            format_loop_duration(interval),
+            summarize_loop_prompt(&prompt)
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn start_dynamic_loop_timer(
+        &mut self,
+        prompt_source: LoopPromptSource,
+        prompt: impl Into<String>,
+        now: Instant,
+    ) -> String {
+        self.start_dynamic_loop_timer_with_config(
+            prompt_source,
+            prompt,
+            LoopTimerConfig::dynamic_default(),
+            now,
+        )
+    }
+
+    pub fn start_dynamic_loop_timer_with_config(
+        &mut self,
+        prompt_source: LoopPromptSource,
+        prompt: impl Into<String>,
+        mut config: LoopTimerConfig,
+        now: Instant,
+    ) -> String {
+        let prompt = prompt.into();
+        let source_label = prompt_source.label();
+        let replaced = self.loop_timer.is_some();
+        config.mode = LoopScheduleMode::Dynamic;
+        config.interval = None;
+        self.loop_timer = Some(LoopTimerState {
+            prompt: prompt.clone(),
+            prompt_source,
+            schedule_mode: LoopScheduleMode::Dynamic,
+            config,
+            interval: Self::LOOP_MIN_INTERVAL,
+            next_fire_at: now,
+            pending_fire: false,
+            blocked_reason: None,
+            last_outcome: None,
+            last_reason: None,
+            run_count: 0,
+            created_at: now,
+            expires_at: now + Self::LOOP_EXPIRATION,
+            last_dynamic_delay: None,
+            next_delay_reason: None,
+            awaiting_dynamic_delay: false,
+        });
+        self.needs_redraw = true;
+
+        let verb = if replaced { "Replaced" } else { "Started" };
+        format!(
+            "{verb} dynamic loop ({source_label}): {}",
+            summarize_loop_prompt(&prompt)
+        )
+    }
+
+    pub fn stop_loop_timer(&mut self) -> String {
+        match self.loop_timer.take() {
+            Some(timer) => {
+                self.needs_redraw = true;
+                format!(
+                    "Stopped loop after {} run{}: {}",
+                    timer.run_count,
+                    if timer.run_count == 1 { "" } else { "s" },
+                    summarize_loop_prompt(&timer.prompt)
+                )
+            }
+            None => "No active loop.".to_string(),
+        }
+    }
+
+    pub fn loop_status_message(&self, now: Instant) -> String {
+        let Some(timer) = self.loop_timer.as_ref() else {
+            return [
+                "No active loop.",
+                "One active loop is allowed per session; starting a new loop replaces the old one.",
+                "Loops expire after 3d.",
+                "",
+                "Usage:",
+                "  /loop <interval> <prompt>",
+                "  /loop <prompt>",
+                "  /loop",
+                "  /loop status",
+                "  /loop resume",
+                "  /loop stop",
+                "",
+                "Examples:",
+                "  /loop 5m check whether CI passed",
+                "  /loop check CI and choose the next delay",
+                "  /loop 1h summarize open PR comments",
+            ]
+            .join("\n");
+        };
+
+        let next_in = timer.next_fire_at.saturating_duration_since(now);
+        let expires_in = timer.expires_at.saturating_duration_since(now);
+        let mut message = match timer.schedule_mode {
+            LoopScheduleMode::Fixed => format!(
+                "Active loop\nOne active loop is allowed per session.\nMode: fixed\nSource: {}\nInterval: {}\nNext run: in {}\nPending: {}\nRuns: {}\nExpires: in {} (3d max)\nPrompt: {}",
+                timer.prompt_source.label(),
+                format_loop_duration(timer.interval),
+                format_loop_duration(next_in),
+                if timer.pending_fire { "yes" } else { "no" },
+                timer.run_count,
+                format_loop_duration(expires_in),
+                summarize_loop_prompt(&timer.prompt)
+            ),
+            LoopScheduleMode::Dynamic => format!(
+                "Active loop\nOne active loop is allowed per session.\nMode: dynamic\nSource: {}\nLast delay: {}\nNext run: in {}\nPending: {}\nRuns: {}\nExpires: in {} (3d max)\nPrompt: {}",
+                timer.prompt_source.label(),
+                timer
+                    .last_dynamic_delay
+                    .map(format_loop_duration)
+                    .unwrap_or_else(|| "not set yet".to_string()),
+                format_loop_duration(next_in),
+                if timer.pending_fire { "yes" } else { "no" },
+                timer.run_count,
+                format_loop_duration(expires_in),
+                summarize_loop_prompt(&timer.prompt)
+            ),
+        };
+        if let Some(description) = timer.config.description.as_deref() {
+            message.push_str(&format!("\nDescription: {description}"));
+        }
+        message.push_str(&format!(
+            "\nDelay range: {}..{}",
+            format_loop_duration(timer.config.min_delay),
+            format_loop_duration(timer.config.max_delay)
+        ));
+        message.push_str(&format!(
+            "\nFallback delay: {}",
+            timer
+                .config
+                .fallback_delay
+                .map(format_loop_duration)
+                .unwrap_or_else(|| "none".to_string())
+        ));
+        message.push_str(&format!(
+            "\nStop policy: {}",
+            timer.config.stop_policy.label()
+        ));
+        if let Some(outcome) = timer.last_outcome {
+            message.push_str(&format!("\nLast outcome: {}", outcome.label()));
+        }
+        if let Some(reason) = timer.last_reason.as_deref() {
+            message.push_str(&format!("\nLast reason: {reason}"));
+        }
+        if let Some(reason) = timer.blocked_reason.as_deref() {
+            message.push_str(&format!("\nBlocked: {reason}"));
+            message.push_str("\nResume: /loop resume");
+        }
+        message
+    }
+
+    pub fn poll_loop_timer(&mut self, now: Instant, can_fire: bool) -> LoopTickOutcome {
+        let Some(timer) = self.loop_timer.as_mut() else {
+            return LoopTickOutcome::None;
+        };
+
+        if now >= timer.expires_at {
+            let prompt = timer.prompt.clone();
+            self.loop_timer = None;
+            self.needs_redraw = true;
+            return LoopTickOutcome::Expired(prompt);
+        }
+
+        if timer.pending_fire {
+            if can_fire {
+                return LoopTickOutcome::Fire(timer.prompt.clone());
+            }
+            return LoopTickOutcome::None;
+        }
+
+        if timer.blocked_reason.is_some() {
+            return LoopTickOutcome::None;
+        }
+
+        if now < timer.next_fire_at {
+            return LoopTickOutcome::None;
+        }
+
+        if can_fire {
+            LoopTickOutcome::Fire(timer.prompt.clone())
+        } else {
+            timer.pending_fire = true;
+            self.needs_redraw = true;
+            LoopTickOutcome::Pending
+        }
+    }
+
+    pub fn mark_loop_dispatch_failed(&mut self, reason: impl Into<String>) {
+        self.mark_loop_blocked(format!("Dispatch failed: {}", reason.into()));
+    }
+
+    pub fn mark_loop_blocked(&mut self, reason: impl Into<String>) {
+        if let Some(timer) = self.loop_timer.as_mut() {
+            timer.pending_fire = true;
+            timer.awaiting_dynamic_delay = false;
+            timer.blocked_reason = Some(reason.into());
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn mark_loop_dispatch_succeeded(&mut self, now: Instant) {
+        if let Some(timer) = self.loop_timer.as_mut() {
+            timer.pending_fire = false;
+            timer.blocked_reason = None;
+            timer.last_outcome = Some(LoopRunOutcome::Next);
+            timer.last_reason = None;
+            timer.run_count = timer.run_count.saturating_add(1);
+            timer.next_fire_at = now + timer.interval;
+            timer.awaiting_dynamic_delay = false;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn mark_loop_dynamic_dispatch_started(&mut self) {
+        if let Some(timer) = self.loop_timer.as_mut()
+            && timer.schedule_mode == LoopScheduleMode::Dynamic
+        {
+            timer.pending_fire = false;
+            timer.blocked_reason = None;
+            timer.awaiting_dynamic_delay = true;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn loop_is_dynamic(&self) -> bool {
+        self.loop_timer
+            .as_ref()
+            .is_some_and(|timer| timer.schedule_mode == LoopScheduleMode::Dynamic)
+    }
+
+    pub fn loop_awaiting_dynamic_delay(&self) -> bool {
+        self.loop_timer
+            .as_ref()
+            .is_some_and(|timer| timer.awaiting_dynamic_delay)
+    }
+
+    pub fn complete_dynamic_loop_turn(
+        &mut self,
+        now: Instant,
+        assistant_text: &str,
+    ) -> DynamicLoopCompletion {
+        let Some(timer) = self.loop_timer.as_ref() else {
+            return DynamicLoopCompletion::Ignored;
+        };
+        if timer.schedule_mode != LoopScheduleMode::Dynamic || !timer.awaiting_dynamic_delay {
+            return DynamicLoopCompletion::Ignored;
+        }
+
+        let config = timer.config.clone();
+        let directive = match parse_loop_directive(assistant_text, &config) {
+            Ok(Some(directive)) => directive,
+            Ok(None) => {
+                if let Some(delay) = config.fallback_delay {
+                    let reason =
+                        "Dynamic loop used fallback delay after missing directive.".to_string();
+                    let Some(timer) = self.loop_timer.as_mut() else {
+                        return DynamicLoopCompletion::Ignored;
+                    };
+                    timer.pending_fire = false;
+                    timer.blocked_reason = None;
+                    timer.awaiting_dynamic_delay = false;
+                    timer.interval = delay;
+                    timer.last_dynamic_delay = Some(delay);
+                    timer.next_delay_reason = Some(reason.clone());
+                    timer.last_outcome = Some(LoopRunOutcome::Fallback);
+                    timer.last_reason = Some(reason.clone());
+                    timer.next_fire_at = now + delay;
+                    timer.run_count = timer.run_count.saturating_add(1);
+                    self.needs_redraw = true;
+                    return DynamicLoopCompletion::FallbackScheduled { delay, reason };
+                }
+                let reason = "Dynamic loop did not provide a loop directive.".to_string();
+                self.mark_loop_blocked(reason.clone());
+                return DynamicLoopCompletion::Blocked { reason };
+            }
+            Err(err) => {
+                self.mark_loop_blocked(err.clone());
+                return DynamicLoopCompletion::Blocked { reason: err };
+            }
+        };
+
+        match directive {
+            LoopDirective::Next { delay, reason } => {
+                let Some(timer) = self.loop_timer.as_mut() else {
+                    return DynamicLoopCompletion::Ignored;
+                };
+                timer.pending_fire = false;
+                timer.blocked_reason = None;
+                timer.awaiting_dynamic_delay = false;
+                timer.interval = delay;
+                timer.last_dynamic_delay = Some(delay);
+                timer.next_delay_reason = Some(reason.clone());
+                timer.last_outcome = Some(LoopRunOutcome::Next);
+                timer.last_reason = Some(reason.clone());
+                timer.next_fire_at = now + delay;
+                timer.run_count = timer.run_count.saturating_add(1);
+                self.needs_redraw = true;
+                DynamicLoopCompletion::Scheduled { delay, reason }
+            }
+            LoopDirective::Blocked { reason } => {
+                let Some(timer) = self.loop_timer.as_mut() else {
+                    return DynamicLoopCompletion::Ignored;
+                };
+                timer.pending_fire = false;
+                timer.blocked_reason = Some(reason.clone());
+                timer.awaiting_dynamic_delay = false;
+                timer.last_outcome = Some(LoopRunOutcome::Blocked);
+                timer.last_reason = Some(reason.clone());
+                timer.run_count = timer.run_count.saturating_add(1);
+                self.needs_redraw = true;
+                DynamicLoopCompletion::Blocked { reason }
+            }
+            LoopDirective::Stop { reason } => {
+                if config.stop_policy == LoopStopPolicy::Agent {
+                    let mut timer = self.loop_timer.take().expect("checked loop timer");
+                    timer.run_count = timer.run_count.saturating_add(1);
+                    self.needs_redraw = true;
+                    DynamicLoopCompletion::Stopped {
+                        reason,
+                        run_count: timer.run_count,
+                    }
+                } else {
+                    let blocked = "Agent requested stop but stop-policy is manual.".to_string();
+                    let Some(timer) = self.loop_timer.as_mut() else {
+                        return DynamicLoopCompletion::Ignored;
+                    };
+                    timer.pending_fire = false;
+                    timer.blocked_reason = Some(blocked.clone());
+                    timer.awaiting_dynamic_delay = false;
+                    timer.last_outcome = Some(LoopRunOutcome::Stop);
+                    timer.last_reason = Some(reason);
+                    self.needs_redraw = true;
+                    DynamicLoopCompletion::Blocked { reason: blocked }
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn dynamic_loop_delay_reason(&self) -> Option<&str> {
+        self.loop_timer
+            .as_ref()
+            .and_then(|timer| timer.next_delay_reason.as_deref())
+    }
+
+    pub fn resolve_loop_prompt(&mut self) -> Result<String, String> {
+        let Some(timer) = self.loop_timer.as_mut() else {
+            return Err("No active loop.".to_string());
+        };
+        match &timer.prompt_source {
+            LoopPromptSource::Command => Ok(timer.prompt.clone()),
+            LoopPromptSource::ProjectLoopMd(path) | LoopPromptSource::UserLoopMd(path) => {
+                let document = read_loop_md_document(path)?;
+                let mut config = document.config;
+                config.mode = timer.schedule_mode;
+                if timer.schedule_mode == LoopScheduleMode::Fixed {
+                    config.interval = Some(timer.interval);
+                }
+                timer.config = config;
+                timer.prompt = document.prompt.clone();
+                Ok(document.prompt)
+            }
+        }
+    }
+
+    pub fn find_loop_md_source(&self) -> Option<LoopPromptSource> {
+        let project_path = self.workspace.join(".codewhale").join("loop.md");
+        if project_path.is_file() {
+            return Some(LoopPromptSource::ProjectLoopMd(project_path));
+        }
+        let user_path = dirs::home_dir()?.join(".codewhale").join("loop.md");
+        if user_path.is_file() {
+            return Some(LoopPromptSource::UserLoopMd(user_path));
+        }
+        None
+    }
+
+    pub fn read_loop_prompt_source(
+        source: &LoopPromptSource,
+    ) -> Result<LoopPromptDocument, String> {
+        match source {
+            LoopPromptSource::Command => Err("Command prompts are already in memory.".to_string()),
+            LoopPromptSource::ProjectLoopMd(path) | LoopPromptSource::UserLoopMd(path) => {
+                read_loop_md_document(path)
+            }
+        }
+    }
+
+    pub fn resume_loop_timer(&mut self) -> String {
+        let Some(timer) = self.loop_timer.as_mut() else {
+            return "No active loop.".to_string();
+        };
+        if timer.blocked_reason.is_none() {
+            return "Loop is not blocked.".to_string();
+        }
+        timer.blocked_reason = None;
+        timer.pending_fire = true;
+        timer.awaiting_dynamic_delay = false;
+        self.needs_redraw = true;
+        "Loop resumed; next tick will run when idle.".to_string()
+    }
+
     /// Pop the most-recently queued message back into the composer for editing
     /// (issue #85 — ↑ affordance). The popped message is parked in
     /// [`Self::queued_draft`] so the next Enter re-queues it carrying its
@@ -5596,6 +6513,21 @@ pub enum AppAction {
     TaskCancel {
         id: String,
     },
+    LoopStart {
+        interval: Duration,
+        prompt_source: LoopPromptSource,
+        prompt: String,
+        config: LoopTimerConfig,
+    },
+    LoopStartDynamic {
+        prompt_source: LoopPromptSource,
+        prompt: String,
+        config: LoopTimerConfig,
+    },
+    LoopStatus,
+    LoopResume,
+    LoopStop,
+    OpenRouterFusionChanged,
     ShellJob(ShellJobAction),
     Mcp(McpUiAction),
     /// Switch to a different config profile without restarting.

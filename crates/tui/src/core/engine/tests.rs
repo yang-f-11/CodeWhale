@@ -1135,6 +1135,9 @@ fn non_yolo_mode_retains_default_defer_policy() {
     assert!(!should_default_defer_tool("git_log", &always_load));
     assert!(!should_default_defer_tool("git_show", &always_load));
     assert!(!should_default_defer_tool("git_status", &always_load));
+    assert!(!should_default_defer_tool("get_goal", &always_load));
+    assert!(!should_default_defer_tool("update_goal", &always_load));
+    assert!(should_default_defer_tool("create_goal", &always_load));
     assert!(!should_default_defer_tool("run_tests", &always_load));
     assert!(!should_default_defer_tool("agent", &always_load));
     assert!(!should_default_defer_tool("read_file", &always_load));
@@ -1158,6 +1161,9 @@ fn model_tool_catalog_applies_native_and_mcp_deferral() {
             api_tool("write_file"),
             api_tool("exec_shell"),
             api_tool("edit_file"),
+            api_tool("get_goal"),
+            api_tool("update_goal"),
+            api_tool("create_goal"),
             api_tool("project_map"),
         ],
         vec![api_tool("list_mcp_resources"), api_tool("mcp_server_write")],
@@ -1176,6 +1182,9 @@ fn model_tool_catalog_applies_native_and_mcp_deferral() {
     assert_eq!(defer_loading("write_file"), Some(false));
     assert_eq!(defer_loading("exec_shell"), Some(false));
     assert_eq!(defer_loading("edit_file"), Some(false));
+    assert_eq!(defer_loading("get_goal"), Some(false));
+    assert_eq!(defer_loading("update_goal"), Some(false));
+    assert_eq!(defer_loading("create_goal"), Some(true));
     assert_eq!(defer_loading("project_map"), Some(true));
     assert_eq!(defer_loading("list_mcp_resources"), Some(false));
     assert_eq!(defer_loading("mcp_server_write"), Some(true));

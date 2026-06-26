@@ -98,6 +98,11 @@ pub enum Event {
     /// `create_goal` or `update_goal` tool calls.
     GoalUpdated { snapshot: GoalSnapshot },
 
+    /// User-visible, deterministic goal terminal notice emitted by the host.
+    /// This is separate from `Status` so complete/blocked evidence lands in
+    /// the transcript without letting the model produce a second final answer.
+    GoalTerminalNotice { message: String },
+
     /// Context compaction started.
     CompactionStarted {
         id: String,

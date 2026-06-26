@@ -26,6 +26,12 @@ pub const MAX_GOAL_CONTINUATIONS_PER_TURN: u32 = 3;
 /// Shared reference to the current runtime goal.
 pub type SharedGoalState = Arc<Mutex<GoalState>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistantGoalTerminalClaim {
+    CompleteOrWaiting,
+    Blocked,
+}
+
 /// Create an empty shared goal state.
 #[must_use]
 pub fn new_shared_goal_state() -> SharedGoalState {
@@ -125,6 +131,7 @@ impl GoalState {
 
                 if changed || status_changed || self.status.is_none() {
                     self.status = Some(status);
+                    self.auto_continue_enabled = status == GoalStatus::Active;
                     self.finished_at = if status == GoalStatus::Active {
                         None
                     } else {
@@ -163,6 +170,48 @@ impl GoalState {
         }
     }
 
+    pub fn record_completion_gate_correction(&mut self) -> u32 {
+        if self.is_active() {
+            self.completion_gate_corrections = self.completion_gate_corrections.saturating_add(1);
+        }
+        self.completion_gate_corrections
+    }
+
+    pub fn reset_completion_gate_corrections(&mut self) {
+        if self.is_active() {
+            self.completion_gate_corrections = 0;
+        }
+    }
+
+    pub fn block_for_state_gate_corrections(&mut self) -> Result<(), &'static str> {
+        self.mark_blocked(
+            "Model reported completion, waiting, or a blocker but did not call update_goal complete/blocked with evidence."
+                .to_string(),
+        )
+    }
+
+    pub fn block_from_assistant_claim(&mut self, assistant_text: &str) -> Result<(), &'static str> {
+        self.mark_blocked(format!(
+            "Model reported the goal is blocked: {}",
+            summarize_goal_blocker(assistant_text)
+        ))
+    }
+
+    pub fn resume(&mut self) -> Result<(), &'static str> {
+        if self.objective.is_none() {
+            return Err("No goal exists to resume.");
+        }
+        self.status = Some(GoalStatus::Active);
+        self.started_at = Some(Instant::now());
+        self.finished_at = None;
+        self.blocker = None;
+        self.evidence = None;
+        self.completion_verification = None;
+        self.completion_gate_corrections = 0;
+        self.auto_continue_enabled = true;
+        Ok(())
+    }
+
     pub fn mark_complete(
         &mut self,
         evidence: String,
@@ -176,6 +225,8 @@ impl GoalState {
         self.evidence = Some(evidence);
         self.blocker = None;
         self.completion_verification = Some(verification);
+        self.completion_gate_corrections = 0;
+        self.auto_continue_enabled = false;
         Ok(())
     }
 
@@ -188,6 +239,8 @@ impl GoalState {
         self.blocker = Some(blocker);
         self.evidence = None;
         self.completion_verification = None;
+        self.completion_gate_corrections = 0;
+        self.auto_continue_enabled = false;
         Ok(())
     }
 
@@ -263,6 +316,11 @@ impl GoalSnapshot {
             completion_verification: None,
         }
     }
+
+    #[must_use]
+    pub fn should_auto_continue(&self) -> bool {
+        self.is_active() && self.auto_continue_enabled
+    }
 }
 
 #[must_use]
@@ -290,6 +348,154 @@ pub fn render_continuation_prompt(snapshot: &GoalSnapshot, continuation_index: u
         crate::prompts::GOAL_CONTINUATION_PROMPT.trim(),
         goal_json,
         continuation_index,
+    )
+}
+
+#[must_use]
+pub fn assistant_goal_terminal_claim(text: &str) -> Option<AssistantGoalTerminalClaim> {
+    let normalized = text.to_ascii_lowercase().replace(['\n', '\r', '\t'], " ");
+    let original = text.replace(['\n', '\r', '\t'], " ");
+
+    let completion_or_waiting = [
+        "已完成",
+        "完成了",
+        "测试通过",
+        "全部通过",
+        "无待处理任务",
+        "没有待处理任务",
+        "当前无待处理任务",
+        "等待您的下一步",
+        "等待你的下一步",
+        "等待用户",
+        "等待指示",
+    ]
+    .iter()
+    .any(|needle| original.contains(needle))
+        || [
+            "task complete",
+            "task completed",
+            "goal complete",
+            "goal completed",
+            "completed successfully",
+            "tests passed",
+            "all tests passed",
+            "no pending tasks",
+            "nothing pending",
+            "waiting for your next instruction",
+            "waiting for next instruction",
+            "awaiting your next instruction",
+            "awaiting next instruction",
+        ]
+        .iter()
+        .any(|needle| normalized.contains(needle));
+
+    let blocked = [
+        "无法继续",
+        "不能继续",
+        "无法完成",
+        "不能完成",
+        "缺少必要",
+        "缺失必要",
+        "缺少",
+        "缺失",
+        "未提供",
+        "需要您提供",
+        "需要你提供",
+        "需要用户提供",
+        "请提供",
+        "没有 update_goal",
+        "无 update_goal",
+        "找不到 update_goal",
+        "没有这个工具",
+        "工具不存在",
+        "工具不可用",
+        "被阻塞",
+        "受阻",
+        "阻塞",
+        "规格文件",
+    ]
+    .iter()
+    .any(|needle| original.contains(needle))
+        || [
+            "blocked",
+            "blocker",
+            "cannot proceed",
+            "can't proceed",
+            "unable to proceed",
+            "cannot continue",
+            "can't continue",
+            "unable to continue",
+            "cannot complete",
+            "can't complete",
+            "missing required",
+            "missing necessary",
+            "missing spec",
+            "missing file",
+            "missing document",
+            "not provided",
+            "no update_goal",
+            "without update_goal",
+            "update_goal tool is not available",
+            "update_goal is not available",
+            "update_goal tool does not exist",
+            "no such tool",
+            "tool is not available",
+            "need you to provide",
+            "need the user to provide",
+            "please provide",
+            "must be provided",
+            "waiting for the missing",
+            "need the missing",
+            "private api spec",
+            "api spec",
+        ]
+        .iter()
+        .any(|needle| normalized.contains(needle));
+
+    if blocked {
+        Some(AssistantGoalTerminalClaim::Blocked)
+    } else if completion_or_waiting {
+        Some(AssistantGoalTerminalClaim::CompleteOrWaiting)
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub fn summarize_goal_blocker(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "assistant did not provide details".to_string();
+    }
+    let mut summary = trimmed
+        .replace(['\n', '\r', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    summary = summary.chars().take(300).collect();
+    if trimmed.chars().count() > 300 {
+        summary.push_str("...");
+    }
+    summary
+}
+
+#[must_use]
+pub fn render_goal_state_gate_correction_prompt(snapshot: &GoalSnapshot) -> String {
+    let goal_json = serde_json::to_string_pretty(snapshot).unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "## Goal State Gate Correction\n\n\
+You said the goal appears complete, no work remains, or progress is blocked, but the goal is still active.\n\
+Do not wait for the user.\n\n\
+Resolve the goal state now:\n\
+- If you already ran a verifier/check, cite the exact command or check and its passing result.\n\
+- If verification is still needed and tools are available, run the appropriate verifier/check now.\n\
+- The `update_goal` function is an available tool call in this session. Do not type it as shell text, a slash command, or plain prose; call the tool named `update_goal`.\n\
+- If completion is verified, call the `update_goal` tool with `status: \"complete\"`, concrete evidence, `verifier_evidence`, and `verification`.\n\
+- If progress is blocked by missing information, missing credentials, missing specs, or an environment issue, call the `update_goal` tool with `status: \"blocked\"` and explain the blocker.\n\
+- If the goal is not complete, continue working toward it.\n\n\
+不要只回复“已完成”、“等待用户下一步”或“无法继续”。不要把 `update_goal` 当成 shell 命令或 slash command。必须使用名为 `update_goal` 的工具调用：如果目标已验证完成，调用 `update_goal` 工具并传 `status: \"complete\"`；如果被缺少信息、凭据、规格或环境问题阻塞，调用 `update_goal` 工具并传 `status: \"blocked\"`。\n\n\
+## Active Goal State\n\n```json\n{}\n```",
+        goal_json
     )
 }
 
@@ -483,7 +689,7 @@ impl ToolSpec for UpdateGoalTool {
     }
 
     fn description(&self) -> &'static str {
-        "Update the runtime goal completion gate. Only mark complete when the objective has verified evidence; mark blocked only after a real blocker prevents progress."
+        "Available tool call for updating the active runtime goal state. Call this tool, not a shell command or slash command, to mark a goal complete with verified evidence or blocked with a real blocker."
     }
 
     fn input_schema(&self) -> Value {

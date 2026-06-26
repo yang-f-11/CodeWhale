@@ -10,7 +10,8 @@ use super::CommandResult;
 /// Declare, show, pause, resume, or close a goal.
 pub fn hunt(app: &mut App, arg: Option<&str>) -> CommandResult {
     match arg {
-        Some("clear") | Some("reset") => {
+        Some("status") => goal_status(app),
+        Some("clear") | Some("reset") | Some("stop") => {
             app.hunt.quarry = None;
             app.hunt.token_budget = None;
             app.hunt.tokens_used = 0;
@@ -56,54 +57,74 @@ pub fn hunt(app: &mut App, arg: Option<&str>) -> CommandResult {
                 AppAction::SendMessage(objective),
             )
         }
-        _ => {
-            if let Some(ref obj) = app.hunt.quarry {
-                let elapsed = app
-                    .hunt
-                    .time_used_seconds
-                    .gt(&0)
-                    .then(|| {
-                        crate::tui::notifications::humanize_duration(
-                            std::time::Duration::from_secs(app.hunt.time_used_seconds),
-                        )
-                    })
-                    .or_else(|| {
-                        app.hunt
-                            .started_at
-                            .map(|t| crate::tui::notifications::humanize_duration(t.elapsed()))
-                    })
-                    .unwrap_or_else(|| "unknown".to_string());
-                let budget_str = app
-                    .hunt
-                    .token_budget
-                    .map(|b| {
-                        let used = if app.hunt.tokens_used > 0 {
-                            app.hunt.tokens_used
-                        } else {
-                            u64::from(app.session.total_conversation_tokens)
-                        };
-                        let pct = if b > 0 {
-                            (used as f64 / f64::from(b) * 100.0).min(100.0)
-                        } else {
-                            0.0
-                        };
-                        format!(" | tokens: {used}/{b} ({pct:.0}%)")
-                    })
-                    .unwrap_or_default();
-                let verdict_label = match app.hunt.verdict {
-                    HuntVerdict::Hunting => "[ACTIVE]",
-                    HuntVerdict::Hunted => "[COMPLETE]",
-                    HuntVerdict::Wounded => "[PAUSED]",
-                    HuntVerdict::Escaped => "[BLOCKED]",
-                };
-                CommandResult::message(format!(
-                    "Goal {verdict_label}: \"{obj}\" - elapsed: {elapsed}{budget_str} | continuations: {}",
-                    app.hunt.continuation_count
+        _ => goal_status(app),
+    }
+}
+
+fn goal_status(app: &App) -> CommandResult {
+    if let Some(ref obj) = app.hunt.quarry {
+        let elapsed = app
+            .hunt
+            .time_used_seconds
+            .gt(&0)
+            .then(|| {
+                crate::tui::notifications::humanize_duration(std::time::Duration::from_secs(
+                    app.hunt.time_used_seconds,
                 ))
-            } else {
-                CommandResult::message(goal_usage())
+            })
+            .or_else(|| {
+                app.hunt
+                    .started_at
+                    .map(|t| crate::tui::notifications::humanize_duration(t.elapsed()))
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let budget_str = app
+            .hunt
+            .token_budget
+            .map(|b| {
+                let used = if app.hunt.tokens_used > 0 {
+                    app.hunt.tokens_used
+                } else {
+                    u64::from(app.session.total_conversation_tokens)
+                };
+                let pct = if b > 0 {
+                    (used as f64 / f64::from(b) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                format!(" | tokens: {used}/{b} ({pct:.0}%)")
+            })
+            .unwrap_or_default();
+        let verdict_label = match app.hunt.verdict {
+            HuntVerdict::Hunting => "[ACTIVE]",
+            HuntVerdict::Hunted => "[COMPLETE]",
+            HuntVerdict::Wounded => "[PAUSED]",
+            HuntVerdict::Escaped => "[BLOCKED]",
+        };
+        let mut message = format!(
+            "Goal {verdict_label}: \"{obj}\" - elapsed: {elapsed}{budget_str} | continuations: {}",
+            app.hunt.continuation_count
+        );
+        if let Ok(state) = app.goal_state.lock() {
+            let snapshot = state.snapshot();
+            if let Some(blocker) = snapshot.blocker.as_deref()
+                && app.hunt.verdict == HuntVerdict::Escaped
+            {
+                message.push_str(&format!("\nBlocked: {blocker}"));
+                message.push_str(
+                    "\nNext: fix the blocker, then run /goal resume; or run /goal clear to remove the goal.",
+                );
+            }
+            if snapshot.completion_gate_corrections > 0 && snapshot.is_active() {
+                message.push_str(&format!(
+                    "\nCompletion gate corrections: {}",
+                    snapshot.completion_gate_corrections
+                ));
             }
         }
+        CommandResult::message(message)
+    } else {
+        CommandResult::message(goal_usage())
     }
 }
 
@@ -122,6 +143,7 @@ fn close_hunt(app: &mut App, verdict: HuntVerdict, status: GoalStatus) -> Comman
         return CommandResult::error(err);
     }
     app.hunt.verdict = verdict;
+    app.sync_runtime_goal_from_hunt();
 
     // Push the new status to the engine's SharedGoalState so the cross-turn
     // continuation loop respects it: pause/blocked stops the loop, complete
@@ -167,6 +189,18 @@ fn resume_hunt(app: &mut App) -> CommandResult {
     app.hunt.verdict = HuntVerdict::Hunting;
     if app.hunt.started_at.is_none() {
         app.hunt.started_at = Some(std::time::Instant::now());
+    }
+    match app.goal_state.lock() {
+        Ok(mut state) => {
+            if let Err(err) = state.resume() {
+                tracing::warn!("runtime goal resume failed: {err}");
+                drop(state);
+                app.sync_runtime_goal_from_hunt();
+            }
+        }
+        Err(err) => {
+            tracing::warn!("runtime goal state lock poisoned during resume: {err}");
+        }
     }
     CommandResult::with_message_and_action("Goal resumed.", AppAction::SendMessage(objective))
 }
@@ -404,6 +438,53 @@ mod tests {
     }
 
     #[test]
+    fn goal_status_keyword_shows_state_without_replacing_objective() {
+        let mut app = create_test_app();
+        let _ = hunt(&mut app, Some("Ship the feature"));
+
+        let result = hunt(&mut app, Some("status"));
+
+        assert!(result.action.is_none());
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Ship the feature")
+        );
+        assert_eq!(app.hunt.quarry.as_deref(), Some("Ship the feature"));
+        assert_eq!(
+            app.goal_state
+                .lock()
+                .expect("goal lock")
+                .snapshot()
+                .objective
+                .as_deref(),
+            Some("Ship the feature")
+        );
+    }
+
+    #[test]
+    fn goal_stop_clears_goal_without_model_dispatch() {
+        let mut app = create_test_app();
+        let _ = hunt(&mut app, Some("Ship the feature"));
+
+        let result = hunt(&mut app, Some("stop"));
+
+        assert!(result.action.is_none());
+        assert!(result.message.as_deref().unwrap().contains("Goal cleared"));
+        assert!(app.hunt.quarry.is_none());
+        assert!(
+            app.goal_state
+                .lock()
+                .expect("goal lock")
+                .snapshot()
+                .objective
+                .is_none()
+        );
+    }
+
+    #[test]
     fn test_verdict_requires_existing_hunt() {
         let mut app = create_test_app();
 
@@ -433,6 +514,10 @@ mod tests {
             app.hunt.verdict.goal_status(),
             crate::tools::goal::GoalStatus::Paused
         );
+        assert_eq!(
+            app.goal_state.lock().expect("goal lock").snapshot().status,
+            "paused"
+        );
 
         let resumed = hunt(&mut app, Some("resume"));
         assert_eq!(app.hunt.verdict, HuntVerdict::Hunting);
@@ -440,9 +525,61 @@ mod tests {
             app.hunt.verdict.goal_status(),
             crate::tools::goal::GoalStatus::Active
         );
+        assert_eq!(
+            app.goal_state.lock().expect("goal lock").snapshot().status,
+            "active"
+        );
         assert!(matches!(
             resumed.action,
             Some(AppAction::SendMessage(msg)) if msg == "Finish release prep"
+        ));
+    }
+
+    #[test]
+    fn goal_terminal_status_commands_sync_runtime_goal_state() {
+        let mut app = create_test_app();
+        let _ = hunt(&mut app, Some("Organize release notes"));
+
+        let blocked = hunt(&mut app, Some("blocked"));
+        assert!(!blocked.is_error);
+        assert_eq!(
+            app.goal_state.lock().expect("goal lock").snapshot().status,
+            "blocked"
+        );
+
+        let _ = hunt(&mut app, Some("Organize release notes"));
+        let completed = hunt(&mut app, Some("complete"));
+        assert!(!completed.is_error);
+        assert_eq!(
+            app.goal_state.lock().expect("goal lock").snapshot().status,
+            "complete"
+        );
+    }
+
+    #[test]
+    fn goal_resume_from_blocked_resets_runtime_window() {
+        let mut app = create_test_app();
+        let _ = hunt(&mut app, Some("Finish a large refactor"));
+        let _ = hunt(&mut app, Some("blocked"));
+
+        let resumed = hunt(&mut app, Some("resume"));
+
+        assert_eq!(app.hunt.verdict, HuntVerdict::Hunting);
+        assert_eq!(
+            app.goal_state.lock().expect("goal lock").snapshot().status,
+            "active"
+        );
+        assert!(
+            app.goal_state
+                .lock()
+                .expect("goal lock")
+                .record_tool_call_start()
+                .is_none(),
+            "resumed goal should accept a new tool call"
+        );
+        assert!(matches!(
+            resumed.action,
+            Some(AppAction::SendMessage(msg)) if msg == "Finish a large refactor"
         ));
     }
 

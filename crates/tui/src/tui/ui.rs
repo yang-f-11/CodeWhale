@@ -127,9 +127,10 @@ use crate::tui::workspace_context;
 use super::key_actions;
 
 use super::app::{
-    App, AppAction, AppMode, HuntVerdict, OnboardingState, PendingProviderSwitch, QueuedMessage,
-    ReasoningEffort, SidebarFocus, StatusToastLevel, SubmitDisposition, TaskPanelEntry,
-    TaskPanelEntryKind, TuiOptions, looks_like_slash_command_input, shell_command_from_bang_input,
+    App, AppAction, AppMode, DynamicLoopCompletion, HuntVerdict, LoopTickOutcome, OnboardingState,
+    OpenRouterFusionOverride, PendingProviderSwitch, QueuedMessage, ReasoningEffort, SidebarFocus,
+    StatusToastLevel, SubmitDisposition, TaskPanelEntry, TaskPanelEntryKind, TuiOptions,
+    looks_like_slash_command_input, shell_command_from_bang_input,
 };
 use super::approval::{
     ApprovalMode, ApprovalRequest, ApprovalView, ElevationRequest, ElevationView, ReviewDecision,
@@ -1500,6 +1501,61 @@ fn should_fetch_deepseek_balance(app: &App) -> bool {
         )
 }
 
+fn can_fire_loop_now(app: &App, has_running_agents: bool) -> bool {
+    !app.is_loading
+        && !app.offline_mode
+        && !app.is_compacting
+        && !app.is_purging
+        && !has_running_agents
+}
+
+fn dynamic_loop_instruction() -> String {
+    [
+        "You are running as a CodeWhale dynamic /loop iteration.",
+        "Complete the user's loop request, then end your final response with exactly one self-closing loop directive.",
+        "Use this directive to continue the loop:",
+        "<codewhale_loop_next delay=\"5m\" reason=\"CI is still running\" />",
+        "Use this directive if progress is blocked by user action or external state:",
+        "<codewhale_loop_blocked reason=\"Need user to log in\" />",
+        "Use this directive only when the loop's ongoing objective is complete:",
+        "<codewhale_loop_stop reason=\"CI passed\" />",
+        "The delay must use s, m, or h units and stay within the configured range.",
+        "If stop-policy is manual, CodeWhale will not auto-stop even if you request loop_stop.",
+    ]
+    .join("\n")
+}
+
+fn latest_assistant_text(app: &App) -> Option<String> {
+    app.history.iter().rev().find_map(|cell| match cell {
+        HistoryCell::Assistant { content, .. } => Some(content.clone()),
+        _ => None,
+    })
+}
+
+fn remove_loop_directive_from_latest_assistant(app: &mut App) {
+    const STARTS: [&str; 3] = [
+        "<codewhale_loop_next",
+        "<codewhale_loop_stop",
+        "<codewhale_loop_blocked",
+    ];
+    let Some(HistoryCell::Assistant { content, .. }) = app
+        .history
+        .iter_mut()
+        .rev()
+        .find(|cell| matches!(cell, HistoryCell::Assistant { .. }))
+    else {
+        return;
+    };
+    let Some(start) = STARTS.iter().filter_map(|start| content.find(start)).min() else {
+        return;
+    };
+    let Some(relative_end) = content[start..].find("/>") else {
+        return;
+    };
+    content.replace_range(start..start + relative_end + 2, "");
+    *content = content.trim_end().to_string();
+}
+
 #[allow(clippy::too_many_lines)]
 async fn run_event_loop(
     terminal: &mut AppTerminal,
@@ -2187,6 +2243,64 @@ async fn run_event_loop(
                             crate::retry_status::clear();
                             crate::tui::notifications::stop_title_animation_quietly();
                         }
+                        if app.loop_awaiting_dynamic_delay() {
+                            match status {
+                                crate::core::events::TurnOutcomeStatus::Completed => {
+                                    let assistant_text =
+                                        latest_assistant_text(app).unwrap_or_default();
+                                    match app
+                                        .complete_dynamic_loop_turn(Instant::now(), &assistant_text)
+                                    {
+                                        DynamicLoopCompletion::Scheduled { reason, .. } => {
+                                            remove_loop_directive_from_latest_assistant(app);
+                                            app.status_message =
+                                                Some(format!("Dynamic loop scheduled: {reason}."));
+                                        }
+                                        DynamicLoopCompletion::FallbackScheduled {
+                                            reason, ..
+                                        } => {
+                                            app.status_message = Some(format!(
+                                                "Dynamic loop scheduled with fallback: {reason}."
+                                            ));
+                                        }
+                                        DynamicLoopCompletion::Stopped { reason, run_count } => {
+                                            remove_loop_directive_from_latest_assistant(app);
+                                            let message = format!(
+                                                "Dynamic loop stopped after {run_count} run{}: {reason}",
+                                                if run_count == 1 { "" } else { "s" }
+                                            );
+                                            app.add_message(HistoryCell::System {
+                                                content: message.clone(),
+                                            });
+                                            app.status_message = Some(message);
+                                        }
+                                        DynamicLoopCompletion::Blocked { reason } => {
+                                            remove_loop_directive_from_latest_assistant(app);
+                                            app.status_message = Some(format!(
+                                                "Dynamic loop blocked ({reason}); use /loop resume after fixing it."
+                                            ));
+                                        }
+                                        DynamicLoopCompletion::Ignored => {}
+                                    }
+                                }
+                                crate::core::events::TurnOutcomeStatus::Interrupted => {
+                                    app.mark_loop_blocked("Dynamic loop turn was interrupted.");
+                                    app.status_message = Some(
+                                        "Dynamic loop interrupted; will retry when idle."
+                                            .to_string(),
+                                    );
+                                }
+                                crate::core::events::TurnOutcomeStatus::Failed => {
+                                    let reason = error
+                                        .clone()
+                                        .unwrap_or_else(|| "dynamic loop turn failed".to_string());
+                                    app.mark_loop_blocked(reason.clone());
+                                    app.status_message = Some(format!(
+                                        "Dynamic loop failed ({reason}); will retry when idle."
+                                    ));
+                                }
+                            }
+                        }
                         let turn_tokens = usage.input_tokens + usage.output_tokens;
                         app.session.total_tokens =
                             app.session.total_tokens.saturating_add(turn_tokens);
@@ -2465,6 +2579,14 @@ async fn run_event_loop(
                     }
                     EngineEvent::Status { message } => {
                         app.status_message = Some(message);
+                    }
+                    EngineEvent::GoalTerminalNotice { message } => {
+                        app.add_message(HistoryCell::System {
+                            content: message.clone(),
+                        });
+                        app.status_message =
+                            Some(message.lines().next().unwrap_or(&message).to_string());
+                        transcript_batch_updated = true;
                     }
                     EngineEvent::GoalUpdated { snapshot } => {
                         if apply_goal_snapshot_to_app(app, &snapshot) {
@@ -3100,6 +3222,67 @@ async fn run_event_loop(
         let allow_workspace_context_refresh =
             !app.is_loading && !has_running_agents && !app.is_compacting && !app.is_purging;
         workspace_context::refresh_if_needed(app, now, allow_workspace_context_refresh);
+
+        match app.poll_loop_timer(now, can_fire_loop_now(app, has_running_agents)) {
+            LoopTickOutcome::None => {}
+            LoopTickOutcome::Pending => {
+                app.status_message =
+                    Some("Loop tick pending until the current turn is idle.".to_string());
+            }
+            LoopTickOutcome::Expired(prompt) => {
+                app.add_message(HistoryCell::System {
+                    content: format!(
+                        "Loop expired after 3 days: {}",
+                        crate::tui::app::summarize_loop_prompt(&prompt)
+                    ),
+                });
+                app.status_message = Some("Loop expired.".to_string());
+            }
+            LoopTickOutcome::Fire(_prompt) => {
+                let prompt = match app.resolve_loop_prompt() {
+                    Ok(prompt) => prompt,
+                    Err(err) => {
+                        app.mark_loop_blocked(err.clone());
+                        app.status_message = Some(format!(
+                            "Loop prompt unavailable ({err}); will retry when idle."
+                        ));
+                        continue;
+                    }
+                };
+                let is_dynamic = app.loop_is_dynamic();
+                let queued = QueuedMessage::new(
+                    prompt,
+                    if is_dynamic {
+                        Some(dynamic_loop_instruction())
+                    } else {
+                        None
+                    },
+                );
+                if let Err(err) = dispatch_user_message(app, config, &engine_handle, queued).await {
+                    app.mark_loop_dispatch_failed(err.to_string());
+                    app.status_message = Some(format!(
+                        "Loop dispatch failed ({err}); will retry when idle."
+                    ));
+                } else if app.is_loading || app.dispatch_started_at.is_some() {
+                    if is_dynamic {
+                        app.mark_loop_dynamic_dispatch_started();
+                        app.status_message = Some("Dynamic loop tick sent.".to_string());
+                    } else {
+                        app.mark_loop_dispatch_succeeded(Instant::now());
+                        app.status_message = Some("Loop tick sent.".to_string());
+                    }
+                } else {
+                    let reason = app
+                        .status_message
+                        .clone()
+                        .unwrap_or_else(|| "dispatch did not start".to_string());
+                    app.mark_loop_dispatch_failed(reason.clone());
+                    app.status_message = Some(format!(
+                        "Loop dispatch blocked ({reason}); will retry when idle."
+                    ));
+                }
+            }
+        }
 
         // Draw is gated by the frame-rate limiter (120 FPS cap). When a
         // redraw is needed but the limiter says we're inside the cooldown
@@ -5016,9 +5199,50 @@ async fn fetch_available_models(config: &Config) -> Result<Vec<String>> {
     let client = DeepSeekClient::new(config)?;
     let models = tokio::time::timeout(Duration::from_secs(20), client.list_models()).await??;
     let mut ids = models.into_iter().map(|model| model.id).collect::<Vec<_>>();
+    ids.extend(
+        crate::config::provider_models_missing_from_live_listing(config.api_provider())
+            .iter()
+            .map(|model| (*model).to_string()),
+    );
     ids.sort();
     ids.dedup();
     Ok(ids)
+}
+
+fn sync_openrouter_fusion_config(app: &App, config: &mut Config) {
+    let fusion = match &app.openrouter_fusion_override {
+        Some(OpenRouterFusionOverride::Disabled) => {
+            Some(crate::config::OpenRouterFusionConfig::disabled())
+        }
+        Some(OpenRouterFusionOverride::Enabled(fusion)) => Some(fusion.clone()),
+        None => app.openrouter_fusion_base.clone(),
+    };
+    config
+        .provider_config_for_mut(ApiProvider::Openrouter)
+        .fusion = fusion;
+}
+
+async fn apply_openrouter_fusion_change(
+    app: &mut App,
+    engine_handle: &mut EngineHandle,
+    config: &mut Config,
+) {
+    sync_openrouter_fusion_config(app, config);
+    let _ = engine_handle.send(Op::Shutdown).await;
+    let engine_config = build_engine_config(app, config);
+    *engine_handle = spawn_engine(engine_config, config);
+    if !app.api_messages.is_empty() {
+        let _ = engine_handle
+            .send(Op::SyncSession {
+                session_id: app.current_session_id.clone(),
+                messages: app.api_messages.clone(),
+                system_prompt: app.system_prompt.clone(),
+                system_prompt_override: false,
+                model: app.model.clone(),
+                workspace: app.workspace.clone(),
+            })
+            .await;
+    }
 }
 
 async fn run_cache_warmup(app: &App, config: &Config) -> Result<(Usage, String, PromptInspection)> {
@@ -7418,6 +7642,62 @@ async fn apply_command_result(
                 }
                 refresh_active_task_panel(app, task_manager).await;
             }
+            AppAction::LoopStart {
+                interval,
+                prompt_source,
+                prompt,
+                config,
+            } => {
+                let message = app.start_fixed_loop_timer_with_config(
+                    interval,
+                    prompt_source,
+                    prompt,
+                    config,
+                    Instant::now(),
+                );
+                app.add_message(HistoryCell::System {
+                    content: message.clone(),
+                });
+                app.status_message = Some(message);
+            }
+            AppAction::LoopStartDynamic {
+                prompt_source,
+                prompt,
+                config,
+            } => {
+                let message = app.start_dynamic_loop_timer_with_config(
+                    prompt_source,
+                    prompt,
+                    config,
+                    Instant::now(),
+                );
+                app.add_message(HistoryCell::System {
+                    content: message.clone(),
+                });
+                app.status_message = Some(message);
+            }
+            AppAction::LoopStatus => {
+                app.add_message(HistoryCell::System {
+                    content: app.loop_status_message(Instant::now()),
+                });
+            }
+            AppAction::LoopResume => {
+                let message = app.resume_loop_timer();
+                app.add_message(HistoryCell::System {
+                    content: message.clone(),
+                });
+                app.status_message = Some(message);
+            }
+            AppAction::LoopStop => {
+                let message = app.stop_loop_timer();
+                app.add_message(HistoryCell::System {
+                    content: message.clone(),
+                });
+                app.status_message = Some(message);
+            }
+            AppAction::OpenRouterFusionChanged => {
+                apply_openrouter_fusion_change(app, engine_handle, config).await;
+            }
             AppAction::ShellJob(action) => {
                 handle_shell_job_action(app, action);
                 // Immediately sync the task panel after cancel/poll so the
@@ -7437,6 +7717,10 @@ async fn apply_command_result(
                     Ok(new_config) => {
                         *config = new_config.clone();
                         app.api_provider = config.api_provider();
+                        app.openrouter_fusion_base = config
+                            .provider_config_for(ApiProvider::Openrouter)
+                            .and_then(|provider| provider.fusion.clone());
+                        sync_openrouter_fusion_config(app, config);
                         let new_model = config.default_model();
                         app.set_model_selection(new_model.clone());
                         app.update_model_compaction_budget();

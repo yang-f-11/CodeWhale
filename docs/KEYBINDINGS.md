@@ -88,6 +88,14 @@ When `[memory] enabled = true`, typing `# foo` and pressing `Enter` appends `foo
 | `Enter` / `Tab`                | Run / complete the highlighted command             |
 | `Esc`                          | Dismiss palette                                     |
 
+Useful slash commands include `/loop <interval> <prompt>` for one fixed
+session-local recurring prompt timer, `/loop <prompt>` for a dynamic loop,
+bare `/loop` to load `.codewhale/loop.md` or `~/.codewhale/loop.md`,
+`/loop status`, `/loop resume`, and `/loop stop`. `loop.md` may include
+frontmatter for mode, delay bounds, fallback delay, stop policy, and
+description. Intervals support seconds from `5s` upward. One loop is active
+per session and it expires after 3 days.
+
 ## Session Picker (`Ctrl-R` or `/sessions`)
 
 | Chord                | Action                                              |

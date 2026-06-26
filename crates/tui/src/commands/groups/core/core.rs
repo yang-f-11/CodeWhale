@@ -4,8 +4,8 @@ use std::fmt::Write;
 use std::path::PathBuf;
 
 use crate::config::{
-    ApiProvider, COMMON_DEEPSEEK_MODELS, normalize_custom_model_id,
-    normalize_model_name_for_provider, provider_passes_model_through,
+    ApiProvider, COMMON_DEEPSEEK_MODELS, model_completion_names_for_provider,
+    normalize_custom_model_id, normalize_model_name_for_provider, provider_passes_model_through,
 };
 use crate::localization::{MessageId, tr};
 use crate::tui::app::{App, AppAction, AppMode, ReasoningEffort};
@@ -151,7 +151,14 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
                 AppAction::UpdateCompaction(app.compaction_config()),
             );
         }
-        let model_id = if app.accepts_custom_model_ids() {
+        let model_id = if app.api_provider == ApiProvider::Openrouter {
+            let Some(model_id) = normalize_known_openrouter_model(name) else {
+                return CommandResult::error(format!(
+                    "Invalid OpenRouter model '{name}'. Use /models to pick from the live OpenRouter list, or use a known model such as openrouter/fusion."
+                ));
+            };
+            model_id
+        } else if app.accepts_custom_model_ids() {
             let Some(model_id) = normalize_custom_model_id(name) else {
                 return CommandResult::error(format!(
                     "Invalid model '{name}'. Expected a non-empty model ID."
@@ -217,6 +224,14 @@ pub fn model(app: &mut App, model_name: Option<&str>) -> CommandResult {
     } else {
         CommandResult::action(AppAction::OpenModelPicker)
     }
+}
+
+fn normalize_known_openrouter_model(name: &str) -> Option<String> {
+    let normalized = normalize_model_name_for_provider(ApiProvider::Openrouter, name)?;
+    model_completion_names_for_provider(ApiProvider::Openrouter)
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(&normalized))
+        .then_some(normalized)
 }
 
 fn provider_model_selection_persist_warning(provider: ApiProvider, model: &str) -> Option<String> {
@@ -1069,6 +1084,45 @@ mod tests {
         assert!(msg.contains("deepseek-v4-pro"));
         assert!(msg.contains("deepseek-v4-flash"));
         assert!(result.action.is_none());
+    }
+
+    #[test]
+    fn model_command_openrouter_accepts_known_alias() {
+        let _settings = SettingsPathGuard::new();
+        let mut app = create_test_app();
+        app.api_provider = crate::config::ApiProvider::Openrouter;
+        app.model_ids_passthrough = true;
+        app.model = "deepseek/deepseek-v4-pro".to_string();
+
+        let result = model(&mut app, Some("fusion"));
+
+        assert!(!result.is_error);
+        assert_eq!(app.model, "openrouter/fusion");
+        assert!(matches!(
+            result.action,
+            Some(AppAction::UpdateCompaction(_))
+        ));
+    }
+
+    #[test]
+    fn model_command_openrouter_rejects_incomplete_model() {
+        let mut app = create_test_app();
+        app.api_provider = crate::config::ApiProvider::Openrouter;
+        app.model_ids_passthrough = true;
+        app.model = "deepseek/deepseek-v4-pro".to_string();
+
+        let result = model(&mut app, Some("openrouter/fus"));
+
+        assert!(result.is_error);
+        assert_eq!(app.model, "deepseek/deepseek-v4-pro");
+        assert!(result.action.is_none());
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Invalid OpenRouter model")
+        );
     }
 
     #[test]
