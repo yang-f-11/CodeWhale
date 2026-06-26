@@ -3385,6 +3385,8 @@ fn apply_goal_snapshot_updates_visible_goal_status() {
             check: "cargo test".to_string(),
             summary: "focused tests passed".to_string(),
         }),
+        completion_gate_corrections: 0,
+        auto_continue_enabled: false,
     };
 
     assert!(apply_goal_snapshot_to_app(&mut app, &completed));
@@ -3407,6 +3409,8 @@ fn apply_goal_snapshot_updates_visible_goal_status() {
         evidence: None,
         blocker: Some("needs user approval".to_string()),
         completion_verification: None,
+        completion_gate_corrections: 0,
+        auto_continue_enabled: false,
     };
 
     assert!(apply_goal_snapshot_to_app(&mut app, &blocked));

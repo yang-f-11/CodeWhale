@@ -145,13 +145,6 @@ impl Engine {
         // (OSC 9 ; 4 indeterminate progress + title spinner).
         crate::tui::notifications::set_taskbar_progress_busy();
         crate::tui::notifications::start_title_animation("CodeWhale");
-        let goal_auto_continue_at_turn_start = self
-            .config
-            .goal_state
-            .lock()
-            .map(|state| state.snapshot().should_auto_continue())
-            .unwrap_or(false);
-
         let client = self
             .deepseek_client
             .clone()
@@ -2325,7 +2318,8 @@ impl Engine {
                         .await;
 
                         if stop_after_terminal_goal_tool.is_none() {
-                            stop_after_terminal_goal_tool = terminal_goal_snapshot;
+                            stop_after_terminal_goal_tool =
+                                terminal_goal_snapshot(&outcome.name, &self.config.goal_state);
                         }
                     }
                     Err(e) => {
@@ -2451,6 +2445,69 @@ impl Engine {
             return None;
         }
 
+        if let Some(claim) =
+            assistant_text.and_then(crate::tools::goal::assistant_goal_terminal_claim)
+        {
+            match claim {
+                crate::tools::goal::AssistantGoalTerminalClaim::Blocked => {
+                    match self.config.goal_state.lock() {
+                        Ok(mut state) => {
+                            let _ = state.block_from_assistant_claim(assistant_text.unwrap_or(""));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "goal state lock poisoned while recording blocked claim: {err}"
+                            );
+                        }
+                    }
+                    self.emit_goal_updated().await;
+                    return None;
+                }
+                crate::tools::goal::AssistantGoalTerminalClaim::CompleteOrWaiting => {
+                    let corrections = match self.config.goal_state.lock() {
+                        Ok(mut state) => state.record_completion_gate_correction(),
+                        Err(err) => {
+                            tracing::warn!(
+                                "goal state lock poisoned while recording completion gate correction: {err}"
+                            );
+                            0
+                        }
+                    };
+                    if corrections >= 2 {
+                        match self.config.goal_state.lock() {
+                            Ok(mut state) => {
+                                let _ = state.block_for_state_gate_corrections();
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "goal state lock poisoned while blocking after repeated completion claim: {err}"
+                                );
+                            }
+                        }
+                        self.emit_goal_updated().await;
+                        return None;
+                    }
+
+                    *continuations_this_turn = (*continuations_this_turn).saturating_add(1);
+                    snapshot = self
+                        .config
+                        .goal_state
+                        .lock()
+                        .map(|state| state.snapshot())
+                        .unwrap_or(snapshot);
+                    let _ = self
+                        .tx_event
+                        .send(Event::status(
+                            "Goal state gate correction required before continuing.".to_string(),
+                        ))
+                        .await;
+                    return Some(crate::tools::goal::render_goal_state_gate_correction_prompt(
+                        &snapshot,
+                    ));
+                }
+            }
+        }
+
         let per_turn_max = crate::tools::goal::MAX_GOAL_CONTINUATIONS_PER_TURN;
         if *continuations_this_turn >= per_turn_max {
             let _ = self
@@ -2519,6 +2576,46 @@ impl Engine {
 
     pub(super) fn messages_with_turn_metadata(&self) -> Vec<Message> {
         self.session.messages.clone().into()
+    }
+}
+
+fn terminal_goal_snapshot(
+    tool_name: &str,
+    goal_state: &crate::tools::goal::SharedGoalState,
+) -> Option<crate::tools::goal::GoalSnapshot> {
+    if tool_name != "update_goal" {
+        return None;
+    }
+
+    let snapshot = goal_state.lock().ok()?.snapshot();
+    if matches!(snapshot.status.as_str(), "complete" | "blocked") {
+        Some(snapshot)
+    } else {
+        None
+    }
+}
+
+fn terminal_goal_status_message(snapshot: &crate::tools::goal::GoalSnapshot) -> String {
+    match snapshot.status.as_str() {
+        "complete" => {
+            let evidence = snapshot
+                .evidence
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("completed with verification");
+            format!("Goal complete: {evidence}")
+        }
+        "blocked" => {
+            let blocker = snapshot
+                .blocker
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("blocked");
+            format!("Goal blocked: {blocker}")
+        }
+        _ => format!("Goal status: {}", snapshot.status),
     }
 }
 

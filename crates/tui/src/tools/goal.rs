@@ -86,6 +86,8 @@ pub struct GoalState {
     evidence: Option<String>,
     blocker: Option<String>,
     completion_verification: Option<GoalCompletionVerification>,
+    completion_gate_corrections: u32,
+    auto_continue_enabled: bool,
 }
 
 impl GoalState {
@@ -155,6 +157,8 @@ impl GoalState {
         self.evidence = None;
         self.blocker = None;
         self.completion_verification = None;
+        self.completion_gate_corrections = 0;
+        self.auto_continue_enabled = false;
     }
 
     pub fn record_usage(&mut self, token_delta: u64, time_delta_seconds: u64) {
@@ -197,6 +201,7 @@ impl GoalState {
         ))
     }
 
+    #[allow(dead_code)]
     pub fn resume(&mut self) -> Result<(), &'static str> {
         if self.objective.is_none() {
             return Err("No goal exists to resume.");
@@ -265,6 +270,8 @@ impl GoalState {
             evidence: self.evidence.clone(),
             blocker: self.blocker.clone(),
             completion_verification: self.completion_verification.clone(),
+            completion_gate_corrections: self.completion_gate_corrections,
+            auto_continue_enabled: self.auto_continue_enabled,
         }
     }
 }
@@ -282,6 +289,8 @@ pub struct GoalSnapshot {
     pub evidence: Option<String>,
     pub blocker: Option<String>,
     pub completion_verification: Option<GoalCompletionVerification>,
+    pub completion_gate_corrections: u32,
+    pub auto_continue_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -314,6 +323,9 @@ impl GoalSnapshot {
             evidence: None,
             blocker: None,
             completion_verification: None,
+            completion_gate_corrections: 0,
+            auto_continue_enabled: thread_goal_status_as_goal_status(goal.status.clone())
+                == GoalStatus::Active,
         }
     }
 
@@ -976,6 +988,8 @@ mod tests {
             evidence: None,
             blocker: None,
             completion_verification: None,
+            completion_gate_corrections: 0,
+            auto_continue_enabled: true,
         };
 
         let prompt = render_continuation_prompt(&snapshot, 2);
