@@ -98,28 +98,78 @@ EOF
 chmod 0755 "$PKG_DIR/install.sh"
 
 cat > "$PKG_DIR/README.distribution.md" <<EOF
-# CodeWhale Linux Binary Distribution
+# CodeWhale — Linux Distribution Guide
 
 Version: ${VERSION}
 Target: ${ARCH}
 
-## Install
+CodeWhale is a multi-provider coding agent packaged here as a Linux binary
+distribution. This package includes the CLI/TUI binaries, selected runtime
+docs, npm wrapper files, and OpenCodeGo/OpenAI-compatible configuration
+examples.
+
+## Prerequisites
+
+- Linux x64 runtime compatible with the bundled binaries
+- A shell with \`tar\`, \`install\`, and \`sha256sum\`
+- An API key for your selected provider
+- Optional: OpenCodeGo or another OpenAI-compatible gateway
+
+## Quick Start
 
 \`\`\`bash
+# Extract the release package
 tar xzf ${PKG_NAME}.tar.gz
 cd ${PKG_NAME}
+
+# Install binaries to ~/.local/bin by default
 ./install.sh
+
+# Confirm the installed version
+codewhale --version
 \`\`\`
 
-By default binaries are installed to \`~/.local/bin\`. Override with:
+To install somewhere else:
 
 \`\`\`bash
 PREFIX=/opt/codewhale sudo -E ./install.sh
 \`\`\`
 
-## Configure OpenCodeGo / OpenAI-Compatible Gateway
+The package installs these commands:
 
-Use either environment variables:
+- \`codewhale\`
+- \`codew\`
+- \`codewhale-tui\`
+
+## Configuration
+
+### Provider Setup
+
+CodeWhale reads user configuration from:
+
+1. \`~/.codewhale/config.toml\`
+2. Provider-specific environment variables
+3. Provider credentials saved by \`codewhale auth set\`
+
+For DeepSeek:
+
+\`\`\`bash
+codewhale auth set --provider deepseek --api-key "YOUR_DEEPSEEK_API_KEY"
+codewhale config set provider deepseek
+codewhale config set model deepseek-v4-pro
+codewhale config set default_text_model deepseek-v4-pro
+\`\`\`
+
+For OpenRouter Fusion:
+
+\`\`\`bash
+codewhale auth set --provider openrouter --api-key "YOUR_OPENROUTER_API_KEY"
+codewhale config set provider openrouter
+codewhale config set model openrouter/fusion
+codewhale config set default_text_model openrouter/fusion
+\`\`\`
+
+For OpenCodeGo or an OpenAI-compatible gateway, either source the example env:
 
 \`\`\`bash
 source examples/opencodego.env.example
@@ -127,23 +177,66 @@ codewhale doctor
 codewhale
 \`\`\`
 
-Or copy the TOML config:
+Or copy the example TOML config:
 
 \`\`\`bash
 mkdir -p ~/.codewhale
 cp examples/config.opencodego.toml ~/.codewhale/config.toml
 \`\`\`
 
-Then edit \`~/.codewhale/config.toml\` and set the OpenCodeGo base URL, API key,
-and model.
+Then edit \`~/.codewhale/config.toml\` and set \`base_url\`, \`api_key\`, and
+\`model\` for your gateway.
+
+## Usage
+
+\`\`\`bash
+# Interactive mode
+codewhale
+
+# Headless exec mode
+codewhale exec "describe this project"
+
+# Check configured provider and credentials
+codewhale auth status
+codewhale doctor
+\`\`\`
+
+## Slash Commands
+
+| Command     | Description                                      |
+|-------------|--------------------------------------------------|
+| \`/help\`     | Show available commands                          |
+| \`/model\`    | Show or switch the current model                 |
+| \`/provider\` | Show or switch the current provider              |
+| \`/goal\`     | Set, pause, resume, complete, or clear a goal    |
+| \`/loop\`     | Start or manage loop timer automation            |
+| \`/fusion\`   | Configure OpenRouter Fusion for the session      |
+| \`/clear\`    | Clear the conversation                           |
+| \`/exit\`     | Exit CodeWhale                                   |
+
+## OpenRouter Fusion Note
+
+\`/fusion\` controls OpenRouter Fusion only. It requires:
+
+\`\`\`text
+/provider openrouter
+/model fusion
+/fusion budget
+\`\`\`
+
+Do not enable \`/fusion\` when running through DeepSeek or OpenCodeGo unless you
+also switch to OpenRouter and configure a valid OpenRouter API key.
 
 ## Included Files
 
 - \`bin/codewhale\`, \`bin/codew\`, \`bin/codewhale-tui\`
-- \`npm/codewhale\` wrapper package files
+- \`install.sh\`
+- \`checksums/codewhale-binaries-sha256.txt\`
 - \`examples/config.opencodego.toml\`
 - \`examples/opencodego.env.example\`
-- selected docs and service env examples
+- \`examples/service-env/\`
+- \`docs/INSTALL.md\`, \`docs/CONFIGURATION.md\`, \`docs/PROVIDERS.md\`, \`docs/SUBAGENTS.md\`
+- \`npm/codewhale/\` wrapper package files
 EOF
 
 (
