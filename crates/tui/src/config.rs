@@ -2174,6 +2174,13 @@ pub struct Config {
     #[serde(default)]
     pub vision_model: Option<VisionModelConfig>,
 
+    /// Dual-plan pipeline configuration (`[dual_plan]` table in config.toml).
+    /// When absent, dual-plan is disabled-equivalent (the router returns
+    /// `normal` for plain inputs), though `/dual-plan` can still force it once
+    /// the command is wired. See [`crate::dual_plan::config::DualPlanConfig`].
+    #[serde(default)]
+    pub dual_plan: Option<crate::dual_plan::config::DualPlanConfig>,
+
     /// Sibling `permissions.toml` ask-rules compiled for runtime checks.
     ///
     /// This is deliberately not part of `config.toml`; it is loaded from the
@@ -5518,6 +5525,7 @@ fn merge_config(base: Config, override_cfg: Config) -> Config {
         strict_tool_mode: override_cfg.strict_tool_mode.or(base.strict_tool_mode),
         runtime_api: override_cfg.runtime_api.or(base.runtime_api),
         workshop: override_cfg.workshop.or(base.workshop),
+        dual_plan: override_cfg.dual_plan.or(base.dual_plan),
         exec_policy_engine: override_cfg.exec_policy_engine,
     }
 }

@@ -5,15 +5,18 @@
 //! planning text. Real execution power stays with CodeWhale's existing plan
 //! executor: the `AppMode::Plan` turn loop in `core::engine`.
 //!
-//! Stage 3 (this revision) ships only the serde schemas and the prompt
-//! templates. Wiring (config, router logic, pipeline, plan adapter, command
-//! registration) lands in later stages and will be added to this module then.
+//! Stage 3 added the serde schemas and prompt templates. Stage 4 adds the
+//! configuration (`[dual_plan]` table) and the rule-based router. The pipeline
+//! (LLM calls), plan adapter, and `/dual-plan` command wiring land in later
+//! stages and will be added to this module then.
 
-// The schemas and prompts defined here are not yet wired into the runtime
-// (router/pipeline/command stages come later). Suppress dead-code warnings for
-// the whole module until the later stages consume these items; remove this
-// attribute once the pipeline calls them.
+// The schemas, prompts, config, and router defined here are not yet wired into
+// the runtime (pipeline/command/executor stages come later). Suppress dead-code
+// warnings for the whole module until the later stages consume these items;
+// remove this attribute once the pipeline calls them.
 #![allow(dead_code)]
 
+pub mod config;
 pub mod prompts;
+pub mod router;
 pub mod schemas;
