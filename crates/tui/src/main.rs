@@ -37,6 +37,7 @@ mod core;
 mod cost_status;
 mod deepseek_theme;
 mod dependencies;
+mod dual_plan;
 mod error_taxonomy;
 mod eval;
 mod execpolicy;
