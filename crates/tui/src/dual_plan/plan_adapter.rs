@@ -171,6 +171,7 @@ fn dedup_strings(items: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::dual_plan::schemas::{ExecutionPolicy, FinalExecutionPlan, RiskLevel, TodoStep};
+    use crate::tools::plan::PlanState;
 
     fn sample_plan() -> FinalExecutionPlan {
         FinalExecutionPlan {
@@ -298,5 +299,31 @@ mod tests {
         let args = to_update_plan_args(&plan);
         assert!(args.plan.is_empty());
         assert_eq!(args.title.as_deref(), Some("g"));
+    }
+
+    /// Acceptance case 5 (inject part): the `UpdatePlanArgs` produced by the
+    /// adapter must be accepted by `PlanState::update` and yield a non-empty
+    /// plan with the dual-plan title. This is the closest unit-level check that
+    /// the engine's `Op::InjectDualPlan` handler will succeed.
+    #[test]
+    fn to_update_plan_args_output_is_accepted_by_plan_state() {
+        let plan = sample_plan();
+        let args = to_update_plan_args(&plan);
+
+        let mut state = PlanState::default();
+        state.update(args);
+
+        // The injected plan has the two sample steps, both pending.
+        assert!(!state.is_empty());
+        assert_eq!(state.steps().len(), 2);
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.title.as_deref(), Some("迁移配置系统"));
+        assert_eq!(snapshot.items.len(), 2);
+        // High-risk step text carries the confirmation marker.
+        assert!(snapshot.items[0].step.contains("[需确认]"));
+        // All injected steps start pending.
+        for item in &snapshot.items {
+            assert_eq!(item.status, StepStatus::Pending);
+        }
     }
 }

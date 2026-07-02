@@ -2501,9 +2501,9 @@ impl Engine {
                             "Goal state gate correction required before continuing.".to_string(),
                         ))
                         .await;
-                    return Some(crate::tools::goal::render_goal_state_gate_correction_prompt(
-                        &snapshot,
-                    ));
+                    return Some(
+                        crate::tools::goal::render_goal_state_gate_correction_prompt(&snapshot),
+                    );
                 }
             }
         }

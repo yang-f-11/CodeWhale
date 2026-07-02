@@ -18,6 +18,13 @@ use super::CommandResult;
 pub fn dual_plan(app: &mut App, arg: Option<&str>) -> CommandResult {
     let _ = app; // app is not mutated in the synchronous command; the UI event
     // loop handles DualPlanRun / DualPlanConfirm / DualPlanCancel.
+    dual_plan_action(arg)
+}
+
+/// Pure decision logic for `/dual-plan`, extracted so it can be unit-tested
+/// without constructing a full `App`. The `app` parameter is unused at this
+/// layer; the UI event loop consumes the returned [`AppAction`].
+fn dual_plan_action(arg: Option<&str>) -> CommandResult {
     let arg = match arg.map(str::trim).filter(|t| !t.is_empty()) {
         Some(a) => a,
         None => return CommandResult::error(dual_plan_usage()),
@@ -41,4 +48,71 @@ fn dual_plan_usage() -> &'static str {
      The generated plan is shown for confirmation; it is not executed automatically.\n\n\
      /dual-plan confirm  — inject the pending plan and switch to Plan mode\n\
      /dual-plan cancel   — discard the pending plan without executing"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/dual-plan <task>` forces the pipeline (bypasses the router) and emits
+    /// `DualPlanRun`. Acceptance case 3.
+    #[test]
+    fn task_arg_forces_dual_plan_run() {
+        let result = dual_plan_action(Some("改造 CodeWhale，加入双模型验证模式"));
+        assert!(result.action.is_some());
+        match result.action {
+            Some(AppAction::DualPlanRun { task }) => {
+                assert_eq!(task, "改造 CodeWhale，加入双模型验证模式");
+            }
+            other => panic!("expected DualPlanRun, got {other:?}"),
+        }
+        assert!(!result.is_error);
+    }
+
+    /// `/dual-plan confirm` (and y/yes aliases) emit `DualPlanConfirm`.
+    /// Acceptance case 5.
+    #[test]
+    fn confirm_emits_dual_plan_confirm() {
+        for arg in ["confirm", "yes", "y"] {
+            let result = dual_plan_action(Some(arg));
+            assert_eq!(result.action, Some(AppAction::DualPlanConfirm), "arg={arg}");
+            assert!(!result.is_error, "arg={arg}");
+        }
+    }
+
+    /// `/dual-plan cancel` (and n/no aliases) emit `DualPlanCancel`.
+    /// Acceptance case 4.
+    #[test]
+    fn cancel_emits_dual_plan_cancel() {
+        for arg in ["cancel", "no", "n"] {
+            let result = dual_plan_action(Some(arg));
+            assert_eq!(result.action, Some(AppAction::DualPlanCancel), "arg={arg}");
+            assert!(!result.is_error, "arg={arg}");
+        }
+    }
+
+    /// No argument → usage error, no action.
+    #[test]
+    fn no_arg_is_usage_error() {
+        let result = dual_plan_action(None);
+        assert!(result.is_error);
+        assert!(result.action.is_none());
+        assert!(result.message.unwrap_or_default().contains("Usage"));
+    }
+
+    /// Empty/whitespace argument → usage error.
+    #[test]
+    fn empty_arg_is_usage_error() {
+        let result = dual_plan_action(Some("   "));
+        assert!(result.is_error);
+    }
+
+    /// A task that happens to look like a confirm keyword is still treated as
+    /// the keyword (confirm/cancel are reserved).
+    #[test]
+    fn reserved_words_take_precedence_over_task() {
+        // "confirm" is the keyword, not a task named "confirm".
+        let result = dual_plan_action(Some("confirm"));
+        assert_eq!(result.action, Some(AppAction::DualPlanConfirm));
+    }
 }

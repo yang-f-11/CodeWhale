@@ -7,6 +7,7 @@ use crate::compaction::CompactionConfig;
 use crate::config::ApiProvider;
 use crate::models::{Message, SystemPrompt};
 use crate::tools::goal::GoalStatus;
+use crate::tools::plan::UpdatePlanArgs;
 use crate::tui::app::AppMode;
 use crate::tui::approval::ApprovalMode;
 use codewhale_protocol::runtime::DynamicToolSpec;
@@ -199,6 +200,12 @@ pub enum Op {
     /// from the session, then re-send with the new content.
     #[allow(dead_code)]
     EditLastTurn { new_message: String },
+
+    /// Inject a dual-plan result into the engine's `plan_state`. The engine
+    /// calls `plan_state.lock().await.update(args)` so the existing plan
+    /// executor (`AppMode::Plan` turn loop) sees the dual-plan steps without
+    /// the model re-planning. Used by `/dual-plan confirm`.
+    InjectDualPlan { args: UpdatePlanArgs },
 
     /// Shutdown the engine
     Shutdown,

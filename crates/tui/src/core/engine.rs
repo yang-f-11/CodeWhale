@@ -1626,6 +1626,23 @@ impl Engine {
                         )
                         .await;
                     }
+                    Op::InjectDualPlan { args } => {
+                        // Inject the dual-plan result into the shared plan state
+                        // so the existing plan executor (`AppMode::Plan` turn
+                        // loop) sees the steps without the model re-planning.
+                        // dual-plan is a plan enhancer, not an executor.
+                        {
+                            let mut plan_state = self.config.plan_state.lock().await;
+                            plan_state.update(args);
+                        }
+                        let _ = self
+                            .tx_event
+                            .send(Event::status(
+                                "Dual-plan injected into plan state; ready for plan executor."
+                                    .to_string(),
+                            ))
+                            .await;
+                    }
                     Op::Shutdown => {
                         break;
                     }
