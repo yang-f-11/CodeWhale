@@ -929,6 +929,55 @@ impl DeepSeekClient {
         Ok(translated)
     }
 
+    /// Single-shot, non-streaming chat completion for the dual-plan pipeline.
+    ///
+    /// This is the dual-plan LLM seam: it sends a `system` + `user` prompt to
+    /// `model` on the same provider/base_url/api_key as every other call (no new
+    /// provider adapter, no bypass of the existing config system), with
+    /// reasoning effort off and a per-call timeout. It returns the raw text
+    /// content so the pipeline can parse it as JSON.
+    pub async fn dual_plan_complete(
+        &self,
+        model: &str,
+        system: &str,
+        user: &str,
+        temperature: f32,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        let url = api_url_with_suffix(
+            &self.base_url,
+            "chat/completions",
+            self.path_suffix.as_deref(),
+        );
+        let model = wire_model_for_provider(self.api_provider, model);
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ],
+            "max_tokens": 8192,
+            "temperature": temperature,
+            "stream": false
+        });
+        apply_reasoning_effort(&mut body, Some("off"), self.api_provider);
+
+        let response = tokio::time::timeout(
+            timeout,
+            self.send_with_retry(|| self.http_client.post(&url).json(&body)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("dual_plan_complete timed out after {timeout:?}"))??;
+
+        let value: serde_json::Value = response.json().await?;
+        let content = value["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("dual_plan_complete: unexpected API response shape"))?
+            .trim()
+            .to_string();
+        Ok(content)
+    }
+
     /// List available models from the provider.
     pub async fn list_models(&self) -> Result<Vec<AvailableModel>> {
         let url = api_url(&self.base_url, "models");
