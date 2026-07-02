@@ -7798,6 +7798,11 @@ async fn apply_command_result(
                             Ok(plan) => {
                                 let rendered = render_plan(&plan);
                                 app.add_message(HistoryCell::System { content: rendered });
+                                // Stash the plan for user confirmation. The
+                                // render_plan prompt already asks the user to
+                                // confirm; /dual-plan confirm injects it, cancel
+                                // discards it.
+                                app.pending_dual_plan = Some(plan);
                             }
                             Err(err) => {
                                 app.add_message(HistoryCell::System {
@@ -7813,6 +7818,40 @@ async fn apply_command_result(
                     }
                 }
                 app.status_message = None;
+            }
+            AppAction::DualPlanConfirm => {
+                use crate::core::ops::Op;
+                use crate::dual_plan::plan_adapter;
+                use crate::tui::app::AppMode;
+
+                let Some(plan) = app.pending_dual_plan.take() else {
+                    app.add_message(HistoryCell::System {
+                        content: "No pending dual-plan to confirm.".to_string(),
+                    });
+                    return Ok(false);
+                };
+                let args = plan_adapter::to_update_plan_args(&plan);
+                // Inject the adapted plan into the engine's plan_state so the
+                // existing plan executor sees it without re-planning.
+                let _ = engine_handle.send(Op::InjectDualPlan { args }).await;
+                // Switch to Plan mode so the plan executor turn loop runs.
+                app.mode = AppMode::Plan;
+                let _ = engine_handle
+                    .send(Op::ChangeMode {
+                        mode: AppMode::Plan,
+                    })
+                    .await;
+                app.add_message(HistoryCell::System {
+                    content: "Dual-plan confirmed. Plan injected and switched to Plan mode.\n\
+                              输入消息即可让 plan executor 按已注入的计划执行（plan 模式不会重新规划覆盖）。"
+                        .to_string(),
+                });
+            }
+            AppAction::DualPlanCancel => {
+                app.pending_dual_plan = None;
+                app.add_message(HistoryCell::System {
+                    content: "Dual-plan cancelled. No plan was executed.".to_string(),
+                });
             }
         }
     }

@@ -1384,6 +1384,11 @@ pub(crate) struct PendingProviderSwitch {
 #[allow(clippy::struct_excessive_bools)]
 pub struct App {
     pub mode: AppMode,
+    /// Pending dual-plan awaiting user confirmation. Set by the `DualPlanRun`
+    /// action after the pipeline produces a `FinalExecutionPlan`; consumed by
+    /// `DualPlanConfirm` (inject into plan executor) or `DualPlanCancel`
+    /// (discard). `None` when no dual-plan is awaiting confirmation.
+    pub pending_dual_plan: Option<crate::dual_plan::schemas::FinalExecutionPlan>,
     /// Registered hotbar actions available for future slot config/render layers.
     #[allow(dead_code)]
     pub hotbar_actions: HotbarActionRegistry,
@@ -2751,6 +2756,7 @@ impl App {
                 .unwrap_or(0);
         Self {
             mode: initial_mode,
+            pending_dual_plan: None,
             hotbar_actions: HotbarActionRegistry::with_builtins(),
             composer: ComposerState {
                 input: initial_input_text,
@@ -6557,6 +6563,13 @@ pub enum AppAction {
     DualPlanRun {
         task: String,
     },
+    /// Confirm the pending dual-plan: inject it into the plan executor by
+    /// switching to `AppMode::Plan` and feeding the adapted `UpdatePlanArgs` to
+    /// the engine's `plan_state`. Consumes `app.pending_dual_plan`.
+    DualPlanConfirm,
+    /// Cancel the pending dual-plan: discard `app.pending_dual_plan` without
+    /// executing anything.
+    DualPlanCancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
