@@ -1,5 +1,6 @@
 //! Project command area: workspace bootstrap, LSP wiring, sharing, and goals.
 
+mod dual_plan;
 mod goal;
 mod init;
 pub mod share;
@@ -18,6 +19,7 @@ impl CommandGroup for ProjectCommands {
             Box::new(FunctionCommand::new(&LSP_INFO, run_lsp)),
             Box::new(FunctionCommand::new(&SHARE_INFO, run_share)),
             Box::new(FunctionCommand::new(&GOAL_INFO, run_goal)),
+            Box::new(FunctionCommand::new(&DUAL_PLAN_INFO, run_dual_plan)),
         ]
     }
 }
@@ -47,6 +49,13 @@ static GOAL_INFO: CommandInfo = CommandInfo {
     description_id: MessageId::CmdGoalDescription,
 };
 
+static DUAL_PLAN_INFO: CommandInfo = CommandInfo {
+    name: "dual-plan",
+    aliases: &["dualplan"],
+    usage: "/dual-plan <task>",
+    description_id: MessageId::CmdDualPlanDescription,
+};
+
 fn run_registered(app: &mut App, name: &str, arg: Option<&str>) -> CommandResult {
     dispatch(app, name, arg).expect("registered project command should dispatch")
 }
@@ -64,6 +73,10 @@ fn run_goal(app: &mut App, arg: Option<&str>) -> CommandResult {
     run_registered(app, "goal", arg)
 }
 
+fn run_dual_plan(app: &mut App, arg: Option<&str>) -> CommandResult {
+    run_registered(app, "dual-plan", arg)
+}
+
 pub(in crate::commands) fn dispatch(
     app: &mut App,
     command: &str,
@@ -74,6 +87,7 @@ pub(in crate::commands) fn dispatch(
         "lsp" => super::config::config::lsp_command(app, arg),
         "share" => share::share(app, arg),
         "goal" | "hunt" | "mubiao" | "狩猎" => goal::hunt(app, arg),
+        "dual-plan" | "dualplan" => dual_plan::dual_plan(app, arg),
         _ => return None,
     };
     Some(result)

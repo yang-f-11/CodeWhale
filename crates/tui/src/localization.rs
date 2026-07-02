@@ -307,6 +307,7 @@ pub enum MessageId {
     CmdHooksDescription,
     CmdAgentDescription,
     CmdGoalDescription,
+    CmdDualPlanDescription,
     CmdInitDescription,
     CmdJobsDescription,
     CmdLinksDescription,
@@ -1391,6 +1392,9 @@ fn english(id: MessageId) -> &'static str {
             "Open a persistent sub-agent session: /agent [0-3] <task>"
         }
         MessageId::CmdGoalDescription => "Set a session goal with optional token budget",
+        MessageId::CmdDualPlanDescription => {
+            "Generate a dual-model (primary/secondary) verified execution plan for a task"
+        }
         MessageId::CmdInitDescription => "Generate AGENTS.md for project",
         MessageId::CmdLspDescription => "Toggle LSP diagnostics on or off",
         MessageId::CmdShareDescription => "Export current session as a shareable web URL",
@@ -2002,6 +2006,9 @@ fn vietnamese(id: MessageId) -> Option<&'static str> {
         MessageId::CmdHooksDescription => "Liệt kê các lifecycle hook đã cấu hình (chỉ đọc)",
         MessageId::CmdAgentDescription => "Mở một phiên sub-agent nền: /agent [0-3] <nhiệm_vụ>",
         MessageId::CmdGoalDescription => "Đặt mục tiêu cho phiên với giới hạn token tùy chọn",
+        MessageId::CmdDualPlanDescription => {
+            "Tạo kế hoạch thực thi được xác minh bởi hai mô hình cho một nhiệm vụ"
+        }
         MessageId::CmdInitDescription => "Tạo tệp AGENTS.md cho dự án",
         MessageId::CmdLspDescription => "Bật hoặc tắt tính năng chẩn đoán LSP",
         MessageId::CmdShareDescription => {
@@ -2815,6 +2822,9 @@ fn japanese(id: MessageId) -> Option<&'static str> {
             "永続サブエージェントセッションを開く: /agent [0-3] <task>"
         }
         MessageId::CmdGoalDescription => "トークンバジェット付きのセッション目標を設定",
+        MessageId::CmdDualPlanDescription => {
+            "タスクに対するデュアルモデル（主/副）検証済み実行計画を生成"
+        }
         MessageId::CmdInitDescription => "プロジェクト用に AGENTS.md を生成",
         MessageId::CmdLspDescription => "LSP 診断のオン・オフを切り替え",
         MessageId::CmdShareDescription => "現在のセッションを共有可能な Web URL としてエクスポート",
@@ -3401,6 +3411,7 @@ fn chinese_simplified(id: MessageId) -> Option<&'static str> {
         MessageId::CmdHooksDescription => "列出已配置的生命周期钩子（只读）",
         MessageId::CmdAgentDescription => "打开持久子代理会话：/agent [0-3] <task>",
         MessageId::CmdGoalDescription => "设置带有可选令牌预算的会话目标",
+        MessageId::CmdDualPlanDescription => "为任务生成双模型（主/副）验证后的执行计划",
         MessageId::CmdInitDescription => "为项目生成 AGENTS.md",
         MessageId::CmdLspDescription => "切换 LSP 诊断的开启或关闭",
         MessageId::CmdShareDescription => "将当前会话导出为可共享的 Web URL",
@@ -3946,6 +3957,9 @@ fn portuguese_brazil(id: MessageId) -> Option<&'static str> {
         }
         MessageId::CmdGoalDescription => {
             "Definir uma meta de sessão com orçamento de tokens opcional"
+        }
+        MessageId::CmdDualPlanDescription => {
+            "Gerar um plano de execução verificado por dois modelos para uma tarefa"
         }
         MessageId::CmdInitDescription => "Gerar AGENTS.md para o projeto",
         MessageId::CmdLspDescription => "Alternar diagnóstico LSP ligado ou desligado",
@@ -4572,6 +4586,9 @@ fn spanish_latin_america(id: MessageId) -> Option<&'static str> {
         }
         MessageId::CmdGoalDescription => {
             "Definir una meta de sesión con presupuesto de tokens opcional"
+        }
+        MessageId::CmdDualPlanDescription => {
+            "Generar un plan de ejecución verificado por dos modelos para una tarea"
         }
         MessageId::CmdInitDescription => "Generar AGENTS.md para el proyecto",
         MessageId::CmdLspDescription => "Alternar diagnóstico LSP encendido o apagado",

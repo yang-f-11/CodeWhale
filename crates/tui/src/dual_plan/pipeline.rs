@@ -26,7 +26,7 @@ use serde::de::DeserializeOwned;
 
 use super::config::{DualPlanConfig, DualPlanStage};
 use super::prompts;
-use super::schemas::{CandidateAnswer, FinalExecutionPlan, JudgeResult, ModelRole};
+use super::schemas::{CandidateAnswer, FinalExecutionPlan, JudgeResult, ModelRole, RiskLevel};
 
 /// System message prepended to every stage's user prompt. Keeps the model
 /// focused on emitting a single JSON object.
@@ -274,6 +274,56 @@ impl DualPlanLlm for crate::client::DeepSeekClient {
         self.dual_plan_complete(model, system, user, temperature, timeout)
             .await
     }
+}
+
+// === Plan rendering ===
+
+/// Render a [`FinalExecutionPlan`] into a user-readable multi-line string.
+///
+/// Each `TodoStep` is shown with its id, title, objective, acceptance, risk,
+/// confirmation flag, target files, and validation commands. A trailing
+/// confirmation prompt is appended. Stage 6 stops here — the prompt is a
+/// placeholder; actual execution wiring is stage 7.
+#[must_use]
+pub fn render_plan(plan: &FinalExecutionPlan) -> String {
+    let mut out = String::new();
+    out.push_str("已生成双模型验证后的执行计划：\n\n");
+    out.push_str(&format!("目标：{}\n", plan.goal));
+    out.push_str(&format!("摘要：{}\n\n", plan.summary));
+
+    for step in &plan.todolist {
+        let risk_label = match step.risk {
+            RiskLevel::High => "高",
+            RiskLevel::Medium => "中",
+            RiskLevel::Low => "低",
+        };
+        let confirm = if step.requires_confirmation {
+            " [需确认]"
+        } else {
+            ""
+        };
+        out.push_str(&format!("{}. {}\n", step.id, step.title));
+        out.push_str(&format!("   目标：{}\n", step.objective));
+        out.push_str(&format!("   验收：{}\n", step.acceptance));
+        out.push_str(&format!("   风险：{}{}\n", risk_label, confirm));
+        if !step.target_files.is_empty() {
+            out.push_str(&format!("   目标文件：{}\n", step.target_files.join(", ")));
+        }
+        if !step.validation_commands.is_empty() {
+            out.push_str(&format!(
+                "   验证命令：{}\n",
+                step.validation_commands.join("; ")
+            ));
+        }
+        if !step.context.is_empty() {
+            out.push_str(&format!("   背景：{}\n", step.context));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("是否切换到 plan 模式并执行？[y/N]\n");
+    out.push_str("（阶段 6 占位：确认与执行逻辑待阶段 7 接入 plan executor）");
+    out
 }
 
 #[cfg(test)]

@@ -6550,6 +6550,13 @@ pub enum AppAction {
         model: String,
         mode: String,
     },
+    /// Run the dual-plan pipeline for a task. The UI event loop builds a
+    /// `DeepSeekClient` from the live config, runs the pipeline, renders the
+    /// resulting `FinalExecutionPlan`, and shows a confirmation prompt. Stage 6
+    /// stops at the prompt — it does not enter the plan executor.
+    DualPlanRun {
+        task: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

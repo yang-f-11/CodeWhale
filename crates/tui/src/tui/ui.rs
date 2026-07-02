@@ -7779,6 +7779,41 @@ async fn apply_command_result(
                 });
                 app.status_message = Some(status);
             }
+            AppAction::DualPlanRun { task } => {
+                use crate::client::DeepSeekClient;
+                use crate::dual_plan::pipeline::{DualPlanPipeline, render_plan};
+
+                let dp_config = config.dual_plan.clone().unwrap_or_default();
+                if !dp_config.enabled {
+                    app.add_message(HistoryCell::System {
+                        content: "Dual-plan is disabled (enabled = false).".to_string(),
+                    });
+                    return Ok(false);
+                }
+                app.status_message = Some("Running dual-plan pipeline…".to_string());
+                match DeepSeekClient::new(config) {
+                    Ok(client) => {
+                        let pipe = DualPlanPipeline::new(client, dp_config, app.model.clone());
+                        match pipe.run(&task).await {
+                            Ok(plan) => {
+                                let rendered = render_plan(&plan);
+                                app.add_message(HistoryCell::System { content: rendered });
+                            }
+                            Err(err) => {
+                                app.add_message(HistoryCell::System {
+                                    content: format!("Dual-plan pipeline failed: {err}"),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        app.add_message(HistoryCell::System {
+                            content: format!("Dual-plan: failed to create LLM client: {err}"),
+                        });
+                    }
+                }
+                app.status_message = None;
+            }
         }
     }
 
