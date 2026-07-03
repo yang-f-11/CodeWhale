@@ -302,6 +302,14 @@ enum TranslationEvent {
     },
 }
 
+#[derive(Debug)]
+enum DualPlanEvent {
+    Completed {
+        task: String,
+        result: Result<crate::dual_plan::schemas::FinalExecutionPlan, String>,
+    },
+}
+
 // Reset scroll region (`\x1b[r`), origin mode (`\x1b[?6l`), and home the cursor
 // (`\x1b[H`) before letting ratatui's diff renderer repaint. The destructive
 // `\x1b[2J\x1b[3J` pair was previously appended here to also wipe the visible
@@ -1570,6 +1578,7 @@ async fn run_event_loop(
     let mut current_streaming_text = String::new();
     let (translation_tx, mut translation_rx) =
         tokio::sync::mpsc::unbounded_channel::<TranslationEvent>();
+    let (dual_plan_tx, mut dual_plan_rx) = tokio::sync::mpsc::unbounded_channel::<DualPlanEvent>();
     let mut pending_translations = 0usize;
     let mut pending_thinking_translations = 0usize;
     let mut last_queue_state = (app.queued_messages.clone(), app.queued_draft.clone());
@@ -1732,6 +1741,34 @@ async fn run_event_loop(
                         && !matches!(app.runtime_turn_status.as_deref(), Some("in_progress"))
                     {
                         app.is_loading = false;
+                    }
+                    app.needs_redraw = true;
+                }
+            }
+        }
+
+        while let Ok(event) = dual_plan_rx.try_recv() {
+            match event {
+                DualPlanEvent::Completed { task, result } => {
+                    app.is_loading = false;
+                    match result {
+                        Ok(plan) => {
+                            let rendered = crate::dual_plan::pipeline::render_plan(&plan);
+                            app.add_message(HistoryCell::System { content: rendered });
+                            app.pending_dual_plan = Some(plan);
+                            app.status_message = Some(
+                                "Dual-Plan complete. Run /dual-plan confirm to apply it."
+                                    .to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            app.add_message(HistoryCell::System {
+                                content: format!(
+                                    "Dual-plan pipeline failed for task `{task}`: {err}"
+                                ),
+                            });
+                            app.status_message = Some("Dual-Plan failed.".to_string());
+                        }
                     }
                     app.needs_redraw = true;
                 }
@@ -3145,6 +3182,7 @@ async fn run_event_loop(
                 &task_manager,
                 &mut engine_handle,
                 &mut web_config_session,
+                &dual_plan_tx,
                 events,
             )
             .await?
@@ -3564,6 +3602,7 @@ async fn run_event_loop(
                     &task_manager,
                     &mut engine_handle,
                     &mut web_config_session,
+                    &dual_plan_tx,
                     events,
                 )
                 .await?
@@ -3983,6 +4022,7 @@ async fn run_event_loop(
                     &task_manager,
                     &mut engine_handle,
                     &mut web_config_session,
+                    &dual_plan_tx,
                     events,
                 )
                 .await?
@@ -4007,6 +4047,7 @@ async fn run_event_loop(
                                 &task_manager,
                                 config,
                                 &mut web_config_session,
+                                &dual_plan_tx,
                                 commands::CommandResult::action(action),
                             )
                             .await?
@@ -4635,6 +4676,7 @@ async fn run_event_loop(
                                 &task_manager,
                                 config,
                                 &mut web_config_session,
+                                &dual_plan_tx,
                                 &input,
                             )
                             .await?
@@ -4694,6 +4736,7 @@ async fn run_event_loop(
                                 &task_manager,
                                 config,
                                 &mut web_config_session,
+                                &dual_plan_tx,
                                 &input,
                             )
                             .await?
@@ -4773,6 +4816,7 @@ async fn run_event_loop(
                                 &task_manager,
                                 config,
                                 &mut web_config_session,
+                                &dual_plan_tx,
                                 &input,
                             )
                             .await?
@@ -7230,6 +7274,7 @@ async fn apply_command_result(
     #[cfg_attr(not(feature = "web"), allow(unused_variables))] web_config_session: &mut Option<
         WebConfigSession,
     >,
+    dual_plan_tx: &tokio::sync::mpsc::UnboundedSender<DualPlanEvent>,
     result: commands::CommandResult,
 ) -> Result<bool> {
     if let Some(msg) = result.message {
@@ -7781,7 +7826,7 @@ async fn apply_command_result(
             }
             AppAction::DualPlanRun { task } => {
                 use crate::client::DeepSeekClient;
-                use crate::dual_plan::pipeline::{DualPlanPipeline, render_plan};
+                use crate::dual_plan::pipeline::DualPlanPipeline;
 
                 let dp_config = config.dual_plan.clone().unwrap_or_default();
                 if !dp_config.enabled {
@@ -7790,34 +7835,32 @@ async fn apply_command_result(
                     });
                     return Ok(false);
                 }
-                app.status_message = Some("Running dual-plan pipeline…".to_string());
+                app.pending_dual_plan = None;
+                app.status_message = Some("Dual-Plan running: primary/secondary...".to_string());
+                app.is_loading = true;
+                app.needs_redraw = true;
                 match DeepSeekClient::new(config) {
                     Ok(client) => {
-                        let pipe = DualPlanPipeline::new(client, dp_config, app.model.clone());
-                        match pipe.run(&task).await {
-                            Ok(plan) => {
-                                let rendered = render_plan(&plan);
-                                app.add_message(HistoryCell::System { content: rendered });
-                                // Stash the plan for user confirmation. The
-                                // render_plan prompt already asks the user to
-                                // confirm; /dual-plan confirm injects it, cancel
-                                // discards it.
-                                app.pending_dual_plan = Some(plan);
-                            }
-                            Err(err) => {
-                                app.add_message(HistoryCell::System {
-                                    content: format!("Dual-plan pipeline failed: {err}"),
-                                });
-                            }
-                        }
+                        let session_model = app.model.clone();
+                        let task_for_event = task.clone();
+                        let tx = dual_plan_tx.clone();
+                        tokio::spawn(async move {
+                            let pipe = DualPlanPipeline::new(client, dp_config, session_model);
+                            let result = pipe.run(&task).await.map_err(|err| err.to_string());
+                            let _ = tx.send(DualPlanEvent::Completed {
+                                task: task_for_event,
+                                result,
+                            });
+                        });
                     }
                     Err(err) => {
+                        app.is_loading = false;
                         app.add_message(HistoryCell::System {
                             content: format!("Dual-plan: failed to create LLM client: {err}"),
                         });
+                        app.status_message = Some("Dual-Plan failed.".to_string());
                     }
                 }
-                app.status_message = None;
             }
             AppAction::DualPlanConfirm => {
                 use crate::core::ops::Op;
@@ -7831,10 +7874,16 @@ async fn apply_command_result(
                     return Ok(false);
                 };
                 let args = plan_adapter::to_update_plan_args(&plan);
+                {
+                    let mut plan_state = app.plan_state.lock().await;
+                    plan_state.update(args.clone());
+                }
                 // Inject the adapted plan into the engine's plan_state so the
                 // existing plan executor sees it without re-planning.
                 let _ = engine_handle.send(Op::InjectDualPlan { args }).await;
-                // Switch to Plan mode so the plan executor turn loop runs.
+                // Switch to Plan mode and reuse the normal Plan accept/revise
+                // prompt. Choosing "1" or "2" switches to Agent/YOLO and
+                // dispatches the existing accepted-plan execution follow-up.
                 app.mode = AppMode::Plan;
                 let _ = engine_handle
                     .send(Op::ChangeMode {
@@ -7842,10 +7891,19 @@ async fn apply_command_result(
                     })
                     .await;
                 app.add_message(HistoryCell::System {
-                    content: "Dual-plan confirmed. Plan injected and switched to Plan mode.\n\
-                              输入消息即可让 plan executor 按已注入的计划执行（plan 模式不会重新规划覆盖）。"
-                        .to_string(),
+                    content: format!(
+                        "Dual-plan confirmed. Plan injected and switched to Plan mode.\n{}",
+                        plan_next_step_prompt()
+                    ),
                 });
+                app.plan_prompt_pending = true;
+                if app.view_stack.top_kind() != Some(ModalKind::PlanPrompt) {
+                    let plan = Some(app.plan_state.lock().await.snapshot());
+                    let todos = Some(app.todos.lock().await.snapshot());
+                    app.view_stack
+                        .push(PlanPromptView::new(plan).with_todos(todos));
+                }
+                app.needs_redraw = true;
             }
             AppAction::DualPlanCancel => {
                 app.pending_dual_plan = None;
@@ -8154,6 +8212,7 @@ async fn execute_command_input(
     task_manager: &SharedTaskManager,
     config: &mut Config,
     web_config_session: &mut Option<WebConfigSession>,
+    dual_plan_tx: &tokio::sync::mpsc::UnboundedSender<DualPlanEvent>,
     input: &str,
 ) -> Result<bool> {
     if let Some(parsed_index) = parse_queue_send_command(input) {
@@ -8190,6 +8249,7 @@ async fn execute_command_input(
         task_manager,
         config,
         web_config_session,
+        dual_plan_tx,
         result,
     )
     .await
@@ -9061,6 +9121,7 @@ async fn handle_view_events(
     task_manager: &SharedTaskManager,
     engine_handle: &mut EngineHandle,
     web_config_session: &mut Option<WebConfigSession>,
+    dual_plan_tx: &tokio::sync::mpsc::UnboundedSender<DualPlanEvent>,
     events: Vec<ViewEvent>,
 ) -> Result<bool> {
     for event in events {
@@ -9074,6 +9135,7 @@ async fn handle_view_events(
                         task_manager,
                         config,
                         &mut *web_config_session,
+                        dual_plan_tx,
                         &command,
                     )
                     .await?
@@ -9439,6 +9501,7 @@ async fn handle_view_events(
                     task_manager,
                     config,
                     &mut *web_config_session,
+                    dual_plan_tx,
                     &command,
                 )
                 .await?

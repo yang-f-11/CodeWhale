@@ -962,14 +962,14 @@ impl DeepSeekClient {
         });
         apply_reasoning_effort(&mut body, Some("off"), self.api_provider);
 
-        let response = tokio::time::timeout(
-            timeout,
-            self.send_with_retry(|| self.http_client.post(&url).json(&body)),
-        )
+        let value: serde_json::Value = tokio::time::timeout(timeout, async {
+            let response = self
+                .send_with_retry(|| self.http_client.post(&url).json(&body))
+                .await?;
+            response.json().await.map_err(anyhow::Error::from)
+        })
         .await
         .map_err(|_| anyhow::anyhow!("dual_plan_complete timed out after {timeout:?}"))??;
-
-        let value: serde_json::Value = response.json().await?;
         let content = value["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("dual_plan_complete: unexpected API response shape"))?
