@@ -321,8 +321,8 @@ pub fn render_plan(plan: &FinalExecutionPlan) -> String {
         out.push('\n');
     }
 
-    out.push_str("是否切换到 plan 模式并执行？[y/N]\n");
-    out.push_str("（阶段 6 占位：确认与执行逻辑待阶段 7 接入 plan executor）");
+    out.push_str("输入 `/dual-plan confirm` 确认此计划并打开 Plan 执行确认。\n");
+    out.push_str("随后选择 `1` 切换到 Agent 模式执行，或选择 `3` 继续修改计划。");
     out
 }
 

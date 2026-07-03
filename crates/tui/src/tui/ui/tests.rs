@@ -6556,7 +6556,7 @@ async fn numeric_plan_choice_still_queues_follow_up_when_busy() {
         app.queued_messages
             .front()
             .map(crate::tui::app::QueuedMessage::content),
-        Some("Proceed with the accepted plan.".to_string())
+        Some("请按已接受的计划开始执行，保持中文回复。".to_string())
     );
 }
 

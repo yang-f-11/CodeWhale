@@ -8472,7 +8472,8 @@ async fn apply_plan_choice(
                 content: "Plan accepted. Switching to Agent mode and starting implementation."
                     .to_string(),
             });
-            let followup = QueuedMessage::new("Proceed with the accepted plan.".to_string(), None);
+            let followup =
+                QueuedMessage::new("请按已接受的计划开始执行，保持中文回复。".to_string(), None);
             if app.is_loading {
                 app.queue_message(followup);
                 app.status_message =
@@ -8487,7 +8488,8 @@ async fn apply_plan_choice(
                 content: "Plan accepted. Switching to YOLO mode and starting implementation."
                     .to_string(),
             });
-            let followup = QueuedMessage::new("Proceed with the accepted plan.".to_string(), None);
+            let followup =
+                QueuedMessage::new("请按已接受的计划开始执行，保持中文回复。".to_string(), None);
             if app.is_loading {
                 app.queue_message(followup);
                 app.status_message =
