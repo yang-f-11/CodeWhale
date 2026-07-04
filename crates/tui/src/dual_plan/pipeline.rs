@@ -26,7 +26,10 @@ use serde::de::DeserializeOwned;
 
 use super::config::{DualPlanConfig, DualPlanStage};
 use super::prompts;
-use super::schemas::{CandidateAnswer, FinalExecutionPlan, JudgeResult, ModelRole, RiskLevel};
+use super::schemas::{
+    CandidateAnswer, FinalExecutionPlan, JudgeResult, ModelRole, PipelineResult, RiskLevel,
+    UniqueSource,
+};
 
 /// System message prepended to every stage's user prompt. Keeps the model
 /// focused on emitting a single JSON object.
@@ -71,12 +74,13 @@ impl<L: DualPlanLlm> DualPlanPipeline<L> {
         }
     }
 
-    /// Run the full pipeline for a user task and return the finalized plan.
+    /// Run the full pipeline and return the complete result including all
+    /// intermediate outputs so the UI can render a Judge analysis panel.
     ///
     /// `primary` and `secondary` run concurrently via `tokio::try_join!`.
     /// `judge` runs after both succeed. `finalizer` runs after `judge`
     /// succeeds. Any parse failure short-circuits to `Err`.
-    pub async fn run(&self, user_task: &str) -> Result<FinalExecutionPlan> {
+    pub async fn run(&self, user_task: &str) -> Result<PipelineResult> {
         let (primary, secondary) =
             tokio::try_join!(self.call_primary(user_task), self.call_secondary(user_task))?;
 
@@ -86,7 +90,12 @@ impl<L: DualPlanLlm> DualPlanPipeline<L> {
             .call_finalizer(user_task, &primary, &secondary, &judge)
             .await?;
 
-        Ok(final_plan)
+        Ok(PipelineResult {
+            primary,
+            secondary,
+            judge,
+            final_plan,
+        })
     }
 
     /// The configuration this pipeline was built with.
@@ -278,14 +287,134 @@ impl DualPlanLlm for crate::client::DeepSeekClient {
 
 // === Plan rendering ===
 
+/// Render the complete pipeline result: Judge analysis first, then final plan.
+///
+/// The Judge panel shows consensus, conflicts, unique points, missing points,
+/// risks, and the final direction. The final plan section lists every step
+/// with its structured fields.
+#[must_use]
+pub fn render_pipeline_result(result: &PipelineResult) -> String {
+    let mut out = render_judge_analysis(&result.judge, &result.primary, &result.secondary);
+    out.push_str("\n\n");
+    out.push_str(&render_final_plan(&result.final_plan));
+    out
+}
+
+/// Render Judge analysis as a human-readable panel.
+///
+/// Shows consensus, conflicts, unique points from each candidate, missing
+/// points / risks, and the final direction the finalizer will follow.
+#[must_use]
+pub fn render_judge_analysis(
+    judge: &JudgeResult,
+    primary: &CandidateAnswer,
+    secondary: &CandidateAnswer,
+) -> String {
+    let mut out = String::new();
+    out.push_str("═══════════ Dual-Plan 分析报告 ═══════════\n\n");
+
+    // ── Candidates ──
+    let primary_model = if primary.model_name.trim().is_empty() {
+        "primary-model"
+    } else {
+        primary.model_name.trim()
+    };
+    let secondary_model = if secondary.model_name.trim().is_empty() {
+        "secondary-model"
+    } else {
+        secondary.model_name.trim()
+    };
+    out.push_str(&format!(
+        "◆ 候选方案\n  Primary  ({primary_model}): {}\n  Secondary ({secondary_model}): {}\n\n",
+        primary.answer, secondary.answer,
+    ));
+
+    // ── Consensus ──
+    if !judge.consensus.is_empty() {
+        out.push_str("◆ 共同点\n");
+        for item in &judge.consensus {
+            out.push_str(&format!("  · {item}\n"));
+        }
+        out.push('\n');
+    }
+
+    // ── Conflicts ──
+    if !judge.conflicts.is_empty() {
+        out.push_str("◆ 分歧点\n");
+        for c in &judge.conflicts {
+            out.push_str(&format!(
+                "  [{topic}]\n    Primary  : {pv}\n    Secondary: {sv}\n    判定     : {decision}\n    理由     : {reason}\n",
+                topic = c.topic,
+                pv = c.primary_view,
+                sv = c.secondary_view,
+                decision = c.decision,
+                reason = c.reason,
+            ));
+        }
+        out.push('\n');
+    }
+
+    // ── Unique points ──
+    let primary_uniques: Vec<_> = judge
+        .unique_points
+        .iter()
+        .filter(|u| u.source == UniqueSource::Primary)
+        .collect();
+    let secondary_uniques: Vec<_> = judge
+        .unique_points
+        .iter()
+        .filter(|u| u.source == UniqueSource::Secondary)
+        .collect();
+    if !primary_uniques.is_empty() {
+        out.push_str("◆ Primary 独到观点\n");
+        for u in &primary_uniques {
+            out.push_str(&format!("  · {}  [有用度: {}]\n", u.point, u.usefulness));
+        }
+        out.push('\n');
+    }
+    if !secondary_uniques.is_empty() {
+        out.push_str("◆ Secondary 独到观点\n");
+        for u in &secondary_uniques {
+            out.push_str(&format!("  · {}  [有用度: {}]\n", u.point, u.usefulness));
+        }
+        out.push('\n');
+    }
+
+    // ── Missing points / Risks ──
+    if !judge.missing_points.is_empty() {
+        out.push_str("◆ 盲点 (两方案均遗漏)\n");
+        for point in &judge.missing_points {
+            out.push_str(&format!("  · {point}\n"));
+        }
+        out.push('\n');
+    }
+
+    if !judge.risks.is_empty() {
+        out.push_str("◆ 评审识别的风险\n");
+        for risk in &judge.risks {
+            out.push_str(&format!("  · {risk}\n"));
+        }
+        out.push('\n');
+    }
+
+    // ── Final direction ──
+    if !judge.final_direction.trim().is_empty() {
+        out.push_str("◆ 最终方向（Finalizer 采纳依据）\n");
+        out.push_str(&format!("  {}\n", judge.final_direction));
+        out.push('\n');
+    }
+
+    out.push_str("──────────────────────────────────────────");
+    out
+}
+
 /// Render a [`FinalExecutionPlan`] into a user-readable multi-line string.
 ///
 /// Each `TodoStep` is shown with its id, title, objective, acceptance, risk,
 /// confirmation flag, target files, and validation commands. A trailing
-/// confirmation prompt is appended. Stage 6 stops here — the prompt is a
-/// placeholder; actual execution wiring is stage 7.
+/// confirmation prompt is appended.
 #[must_use]
-pub fn render_plan(plan: &FinalExecutionPlan) -> String {
+pub fn render_final_plan(plan: &FinalExecutionPlan) -> String {
     let mut out = String::new();
     out.push_str("已生成双模型验证后的执行计划：\n\n");
     out.push_str(&format!("目标：{}\n", plan.goal));
@@ -324,6 +453,14 @@ pub fn render_plan(plan: &FinalExecutionPlan) -> String {
     out.push_str("输入 `/dual-plan confirm` 确认此计划并打开 Plan 执行确认。\n");
     out.push_str("随后选择 `1` 切换到 Agent 模式执行，或选择 `3` 继续修改计划。");
     out
+}
+
+/// Backward-compatible alias: render only the final plan from a
+/// [`FinalExecutionPlan`]. Prefer [`render_pipeline_result`] when a
+/// [`PipelineResult`] is available.
+#[must_use]
+pub fn render_plan(plan: &FinalExecutionPlan) -> String {
+    render_final_plan(plan)
 }
 
 #[cfg(test)]
@@ -389,10 +526,13 @@ mod tests {
     async fn full_pipeline_succeeds() {
         let llm = MockLlm::new(ok_responses());
         let pipe = DualPlanPipeline::new(llm, default_config(), "deepseek-v4-pro".to_string());
-        let plan = pipe.run("改造项目").await.unwrap();
-        assert_eq!(plan.goal, "g");
-        assert_eq!(plan.todolist.len(), 1);
-        assert_eq!(plan.todolist[0].id, "T1");
+        let result = pipe.run("改造项目").await.unwrap();
+        assert_eq!(result.final_plan.goal, "g");
+        assert_eq!(result.final_plan.todolist.len(), 1);
+        assert_eq!(result.final_plan.todolist[0].id, "T1");
+        // Intermediate results are also exposed.
+        assert!(!result.primary.answer.is_empty());
+        assert!(!result.judge.final_direction.trim().is_empty());
     }
 
     #[tokio::test]
@@ -438,8 +578,8 @@ mod tests {
         ];
         let llm = MockLlm::new(fenced);
         let pipe = DualPlanPipeline::new(llm, default_config(), "m".to_string());
-        let plan = pipe.run("改造项目").await.unwrap();
-        assert_eq!(plan.goal, "g");
+        let result = pipe.run("改造项目").await.unwrap();
+        assert_eq!(result.final_plan.goal, "g");
     }
 
     #[tokio::test]
@@ -449,10 +589,9 @@ mod tests {
         r[1] = r#"{"model_role":"primary","model_name":"m-b","answer":"方案B"}"#.to_string();
         let llm = MockLlm::new(r);
         let pipe = DualPlanPipeline::new(llm, default_config(), "m".to_string());
-        // We can't observe the internal CandidateAnswer directly, but the
-        // pipeline should still succeed (judge/finalizer get valid JSON).
-        let plan = pipe.run("改造项目").await;
-        assert!(plan.is_ok());
+        // The pipeline should still succeed (judge/finalizer get valid JSON).
+        let result = pipe.run("改造项目").await;
+        assert!(result.is_ok());
     }
 
     // --- parse_structured unit tests ---

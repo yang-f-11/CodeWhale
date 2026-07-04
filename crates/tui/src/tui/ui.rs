@@ -306,7 +306,7 @@ enum TranslationEvent {
 enum DualPlanEvent {
     Completed {
         task: String,
-        result: Result<crate::dual_plan::schemas::FinalExecutionPlan, String>,
+        result: Result<crate::dual_plan::schemas::PipelineResult, String>,
     },
 }
 
@@ -1752,10 +1752,14 @@ async fn run_event_loop(
                 DualPlanEvent::Completed { task, result } => {
                     app.is_loading = false;
                     match result {
-                        Ok(plan) => {
-                            let rendered = crate::dual_plan::pipeline::render_plan(&plan);
+                        Ok(pipeline_result) => {
+                            let rendered = crate::dual_plan::pipeline::render_pipeline_result(
+                                &pipeline_result,
+                            );
                             app.add_message(HistoryCell::System { content: rendered });
-                            app.pending_dual_plan = Some(plan);
+                            // pending_dual_plan only holds the final plan so
+                            // confirm/PlanPromptView flow is unchanged.
+                            app.pending_dual_plan = Some(pipeline_result.final_plan);
                             app.status_message = Some(
                                 "Dual-Plan complete. Run /dual-plan confirm to apply it."
                                     .to_string(),

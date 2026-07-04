@@ -217,6 +217,23 @@ impl FinalExecutionPlan {
     }
 }
 
+/// The complete result of a dual-plan pipeline run.
+///
+/// Carries every intermediate output so the UI can present a rich Judge
+/// analysis panel before showing the final plan. `final_plan` is the only
+/// field consumed by `DualPlanConfirm` / `plan_adapter`.
+#[derive(Debug, Clone)]
+pub struct PipelineResult {
+    /// Primary candidate answer.
+    pub primary: CandidateAnswer,
+    /// Secondary candidate answer.
+    pub secondary: CandidateAnswer,
+    /// Judge verdict (consensus, conflicts, unique points, etc.).
+    pub judge: JudgeResult,
+    /// Finalized execution plan (ready for PlanState injection).
+    pub final_plan: FinalExecutionPlan,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
