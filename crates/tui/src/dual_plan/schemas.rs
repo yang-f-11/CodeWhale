@@ -226,12 +226,16 @@ impl FinalExecutionPlan {
 pub struct PipelineResult {
     /// Primary candidate answer.
     pub primary: CandidateAnswer,
-    /// Secondary candidate answer.
+    /// Secondary candidate answer (may be a placeholder on fallback).
     pub secondary: CandidateAnswer,
     /// Judge verdict (consensus, conflicts, unique points, etc.).
     pub judge: JudgeResult,
     /// Finalized execution plan (ready for PlanState injection).
     pub final_plan: FinalExecutionPlan,
+    /// Warnings collected during pipeline execution (e.g. "secondary
+    /// failed, fell back to primary_only").
+    #[cfg_attr(test, allow(dead_code))]
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]

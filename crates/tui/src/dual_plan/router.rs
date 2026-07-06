@@ -52,6 +52,13 @@ const DUAL_PLAN_KEYWORDS: &[&str] = &[
     "goal 模式",
     "迁移",
     "配置变更",
+    "测试计划",
+    "风险评估",
+    "持久化风险",
+    "配置损坏",
+    "重启读取",
+    "回滚",
+    "测试覆盖",
 ];
 
 const NORMAL_KEYWORDS: &[&str] = &[
@@ -329,5 +336,38 @@ mod tests {
     fn route_by_rules_returns_none_when_no_keyword_matches() {
         let router = Router::with_defaults();
         assert!(router.route_by_rules("xyzzy quux").is_none());
+    }
+
+    // --- Phase 3: extended complex-task keywords ---
+
+    #[test]
+    fn complex_risk_persistence_phrases_are_dual_plan() {
+        let router = Router::with_defaults();
+        for input in [
+            "请评估持久化风险和配置损坏的可能性",
+            "分析重启读取流程中的回滚策略",
+            "编写测试计划和测试覆盖方案",
+            "风险评估与回滚机制",
+        ] {
+            let d = router.route(input);
+            assert_eq!(
+                d.route,
+                Route::DualPlan,
+                "input={input:?}: expected DualPlan, got {d:?}"
+            );
+            assert_eq!(d.task_type, TaskType::Execution);
+        }
+    }
+
+    #[test]
+    fn simple_qa_still_normal_with_new_keywords_nearby() {
+        let router = Router::with_defaults();
+        let d = router.route("Rust 中 Option 和 Result 的区别是什么？");
+        assert_eq!(
+            d.route,
+            Route::Normal,
+            "simple QA must not be dual-plan: {d:?}"
+        );
+        assert_eq!(d.task_type, TaskType::Qa);
     }
 }

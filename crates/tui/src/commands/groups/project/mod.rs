@@ -1,6 +1,7 @@
 //! Project command area: workspace bootstrap, LSP wiring, sharing, and goals.
 
 mod dual_plan;
+mod dual_plan_models;
 mod goal;
 mod init;
 pub mod share;

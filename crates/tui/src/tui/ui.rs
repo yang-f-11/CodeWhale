@@ -308,6 +308,12 @@ enum DualPlanEvent {
         task: String,
         result: Result<crate::dual_plan::schemas::PipelineResult, String>,
     },
+    /// Router LLM check result: the async router model suggests dual-plan.
+    RouterSuggestion { task: String, reason: String },
+    /// Router LLM returned normal — dispatch original task to Agent.
+    RouterNormal { task: String, reason: String },
+    /// Router LLM failed — dispatch original task to Agent.
+    RouterFailed { task: String, error: String },
 }
 
 // Reset scroll region (`\x1b[r`), origin mode (`\x1b[?6l`), and home the cursor
@@ -1773,6 +1779,45 @@ async fn run_event_loop(
                             });
                             app.status_message = Some("Dual-Plan failed.".to_string());
                         }
+                    }
+                    app.needs_redraw = true;
+                }
+                DualPlanEvent::RouterSuggestion { task, reason } => {
+                    app.router_suggestion = Some((task.clone(), reason.clone()));
+                    app.add_message(HistoryCell::System {
+                        content: format!(
+                            "Dual-Plan 建议 (LLM): {}\n\
+                             [1] 使用 Dual-Plan 生成执行计划\n\
+                             [2] 普通 Agent 直接执行\n\
+                             (输入 1 或 2 作出选择，或输入其他内容取消)",
+                            reason,
+                        ),
+                    });
+                    app.needs_redraw = true;
+                }
+                DualPlanEvent::RouterNormal { task, reason } => {
+                    let _ = reason; // unused here
+                    app.add_message(HistoryCell::System {
+                        content: format!("LLM Router 判定普通任务，按普通 Agent 处理。"),
+                    });
+                    let queued = build_queued_message(app, task);
+                    if app.is_loading {
+                        let _ = steer_user_message(app, &engine_handle, queued).await;
+                    } else {
+                        submit_or_steer_message(app, config, &engine_handle, queued).await?;
+                    }
+                    app.needs_redraw = true;
+                }
+                DualPlanEvent::RouterFailed { task, error } => {
+                    let description = classify_router_error_message(&error);
+                    app.add_message(HistoryCell::System {
+                        content: description,
+                    });
+                    let queued = build_queued_message(app, task);
+                    if app.is_loading {
+                        let _ = steer_user_message(app, &engine_handle, queued).await;
+                    } else {
+                        submit_or_steer_message(app, config, &engine_handle, queued).await?;
                     }
                     app.needs_redraw = true;
                 }
@@ -4672,6 +4717,18 @@ async fn run_event_loop(
                         if handle_bang_shell_input(app, &engine_handle, &input).await? {
                             continue;
                         }
+                        if maybe_handle_dual_plan_router_input(
+                            app,
+                            config,
+                            &dual_plan_tx,
+                            &engine_handle,
+                            &input,
+                            app.is_loading,
+                        )
+                        .await?
+                        {
+                            continue;
+                        }
                         if looks_like_slash_command_input(&input) {
                             if execute_command_input(
                                 terminal,
@@ -4730,6 +4787,18 @@ async fn run_event_loop(
                 {
                     if let Some(input) = app.submit_input() {
                         if handle_bang_shell_input(app, &engine_handle, &input).await? {
+                            continue;
+                        }
+                        if maybe_handle_dual_plan_router_input(
+                            app,
+                            config,
+                            &dual_plan_tx,
+                            &engine_handle,
+                            &input,
+                            app.is_loading,
+                        )
+                        .await?
+                        {
                             continue;
                         }
                         if looks_like_slash_command_input(&input) {
@@ -4810,6 +4879,18 @@ async fn run_event_loop(
                             continue;
                         }
                         if handle_bang_shell_input(app, &engine_handle, &input).await? {
+                            continue;
+                        }
+                        if maybe_handle_dual_plan_router_input(
+                            app,
+                            config,
+                            &dual_plan_tx,
+                            &engine_handle,
+                            &input,
+                            app.is_loading,
+                        )
+                        .await?
+                        {
                             continue;
                         }
                         if looks_like_slash_command_input(&input) {
@@ -7914,6 +7995,108 @@ async fn apply_command_result(
                 app.add_message(HistoryCell::System {
                     content: "Dual-plan cancelled. No plan was executed.".to_string(),
                 });
+            }
+            AppAction::DualPlanModels { update } => {
+                let dp = config.dual_plan.get_or_insert_with(Default::default);
+                if update.show {
+                    let msg = format!(
+                        "当前 dual-plan 模型 (session-local):\n  \
+                         primary:   {}\n  \
+                         secondary: {}\n  \
+                         judge:     {}\n  \
+                         finalizer: {}",
+                        dp.primary_model.as_deref().unwrap_or("(session default)"),
+                        dp.secondary_model.as_deref().unwrap_or("(session default)"),
+                        dp.judge_model.as_deref().unwrap_or("(session default)"),
+                        dp.finalizer_model.as_deref().unwrap_or("(session default)"),
+                    );
+                    app.add_message(HistoryCell::System { content: msg });
+                    return Ok(false);
+                }
+
+                // Apply updates (session-local by default).
+                let mut changes: Vec<&str> = Vec::new();
+                if let Some(m) = &update.primary {
+                    if m.is_empty() {
+                        app.add_message(HistoryCell::System {
+                            content: "Error: primary model name cannot be empty.".to_string(),
+                        });
+                        return Ok(false);
+                    }
+                    dp.primary_model = Some(m.clone());
+                    changes.push("primary");
+                }
+                if let Some(m) = &update.secondary {
+                    if m.is_empty() {
+                        app.add_message(HistoryCell::System {
+                            content: "Error: secondary model name cannot be empty.".to_string(),
+                        });
+                        return Ok(false);
+                    }
+                    dp.secondary_model = Some(m.clone());
+                    changes.push("secondary");
+                }
+                if let Some(m) = &update.judge {
+                    if m.is_empty() {
+                        app.add_message(HistoryCell::System {
+                            content: "Error: judge model name cannot be empty.".to_string(),
+                        });
+                        return Ok(false);
+                    }
+                    dp.judge_model = Some(m.clone());
+                    changes.push("judge");
+                }
+                if let Some(m) = &update.finalizer {
+                    if m.is_empty() {
+                        app.add_message(HistoryCell::System {
+                            content: "Error: finalizer model name cannot be empty.".to_string(),
+                        });
+                        return Ok(false);
+                    }
+                    dp.finalizer_model = Some(m.clone());
+                    changes.push("finalizer");
+                }
+
+                let mut message = format!("Updated (session-local): {}", changes.join(", "));
+
+                // Persist to [dual_plan] table in config.toml if --save.
+                if update.save {
+                    let cfg_path = app.config_path.clone();
+                    let dp_clone = dp.clone();
+                    let persist = tokio::task::spawn_blocking(move || {
+                        use crate::config_persistence::persist_dual_plan_string_fields;
+                        let path = cfg_path.as_deref();
+                        let mut fields: Vec<(&str, &str)> = Vec::new();
+                        fields.extend(
+                            dp_clone
+                                .primary_model
+                                .as_deref()
+                                .map(|m| ("primary_model", m)),
+                        );
+                        fields.extend(
+                            dp_clone
+                                .secondary_model
+                                .as_deref()
+                                .map(|m| ("secondary_model", m)),
+                        );
+                        fields.extend(dp_clone.judge_model.as_deref().map(|m| ("judge_model", m)));
+                        fields.extend(
+                            dp_clone
+                                .finalizer_model
+                                .as_deref()
+                                .map(|m| ("finalizer_model", m)),
+                        );
+                        if fields.is_empty() {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        persist_dual_plan_string_fields(path, &fields).map(|_| ())?;
+                        Ok(())
+                    });
+                    let _ = persist.await;
+                    message.push_str(" (saved to [dual_plan])");
+                }
+
+                app.add_message(HistoryCell::System { content: message });
             }
         }
     }
@@ -11707,6 +11890,242 @@ fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
     let minor = parts.next()?.parse::<u32>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
     Some((major, minor, patch))
+}
+
+/// Phase 3: check and possibly handle pending router suggestion, then run
+/// the rule-based router on a plain input.  Returns `Ok(true)` when the input
+/// was consumed (suggestion pending / accepted / declined) so the caller
+/// should skip normal message processing.
+async fn maybe_handle_dual_plan_router_input(
+    app: &mut App,
+    config: &Config,
+    dual_plan_tx: &tokio::sync::mpsc::UnboundedSender<DualPlanEvent>,
+    engine_handle: &EngineHandle,
+    input: &str,
+    is_loading: bool,
+) -> Result<bool> {
+    // 1. If a router suggestion is pending, handle the choice.
+    if let Some((task_text, _)) = app.router_suggestion.take() {
+        let trimmed = input.trim();
+        match trimmed {
+            "1" => {
+                // Accept → launch DualPlanRun with the saved task text.
+                app.add_message(HistoryCell::System {
+                    content: "Dual-plan suggestion accepted. 启动双模型计划生成…".to_string(),
+                });
+                app.pending_dual_plan = None;
+                app.status_message = Some("Dual-Plan running: primary/secondary...".to_string());
+                app.is_loading = true;
+                app.needs_redraw = true;
+
+                let dp_config = config.dual_plan.clone().unwrap_or_default();
+                match crate::client::DeepSeekClient::new(config) {
+                    Ok(client) => {
+                        let session_model = app.model.clone();
+                        let tx = dual_plan_tx.clone();
+                        tokio::spawn(async move {
+                            use crate::dual_plan::pipeline::DualPlanPipeline;
+                            let pipe = DualPlanPipeline::new(client, dp_config, session_model);
+                            let result = pipe.run(&task_text).await.map_err(|err| err.to_string());
+                            let _ = tx.send(DualPlanEvent::Completed {
+                                task: task_text,
+                                result,
+                            });
+                        });
+                    }
+                    Err(err) => {
+                        app.is_loading = false;
+                        app.add_message(HistoryCell::System {
+                            content: format!("Dual-plan: failed to create LLM client: {err}"),
+                        });
+                        app.status_message = Some("Dual-Plan failed.".to_string());
+                    }
+                }
+                return Ok(true); // consumed
+            }
+            "2" => {
+                // Decline → send the saved task text as a normal Agent message.
+                app.add_message(HistoryCell::System {
+                    content: "Dual-plan suggestion declined. 已切换为普通 Agent 模式。".to_string(),
+                });
+                let queued = build_queued_message(app, task_text);
+                if is_loading {
+                    if let Err(err) = steer_user_message(app, engine_handle, queued.clone()).await {
+                        app.queue_message(queued);
+                        app.status_message = Some(format!("Steer failed ({err})"));
+                    }
+                } else {
+                    crate::tui::ui::submit_or_steer_message(app, config, engine_handle, queued)
+                        .await?;
+                }
+                return Ok(true);
+            }
+            _ => {
+                // Any other input → clear suggestion, fall through to process
+                // the current input normally.
+            }
+        }
+    }
+
+    // 2. Only router plain non‑slash inputs.
+    if looks_like_slash_command_input(input) {
+        return Ok(false);
+    }
+
+    // 3. Rule‑based Router.
+    let dp_config = config.dual_plan.clone().unwrap_or_default();
+    if !dp_config.enabled || dp_config.mode == crate::dual_plan::config::DualPlanMode::Never {
+        return Ok(false);
+    }
+
+    use crate::dual_plan::router::Router;
+    let router = Router::new(dp_config.clone());
+    let decision = router.route(input);
+
+    if decision.route == crate::dual_plan::schemas::Route::DualPlan {
+        app.router_suggestion = Some((input.to_string(), decision.reason.clone()));
+        let risk_prefix = if decision.risk_level == crate::dual_plan::schemas::RiskLevel::High {
+            "⚠ 高风险操作："
+        } else {
+            ""
+        };
+        app.add_message(HistoryCell::System {
+            content: format!(
+                "{risk_prefix}{}\n\
+                 [1] 使用 Dual-Plan 生成执行计划 (推荐)\n\
+                 [2] 普通 Agent 直接执行\n\
+                 (输入 1 或 2 作出选择，或输入其他内容以普通方式发送)",
+                decision.reason,
+            ),
+        });
+        app.needs_redraw = true;
+        return Ok(true); // consumed: suggestion shown
+    }
+
+    // 4. Rules inconclusive + mode=Auto → spawn async LLM router.
+    //    The input is consumed here; the LLM result will dispatch the
+    //    original task later via RouterSuggestion / RouterNormal / RouterFailed.
+    if dp_config.mode == crate::dual_plan::config::DualPlanMode::Auto
+        && decision.reason.contains("规则未命中")
+    {
+        let tx = dual_plan_tx.clone();
+        let task_clone = input.to_string();
+        let config_clone = config.clone();
+        let dp_clone = dp_config.clone();
+        app.status_message = Some("Router checking…".to_string());
+        app.needs_redraw = true;
+        tokio::spawn(async move {
+            let _ = run_router_llm_check(&tx, task_clone, config_clone, dp_clone).await;
+        });
+        return Ok(true); // consumed: LLM fallback in progress
+    }
+
+    Ok(false) // proceed with normal message processing
+}
+
+/// Phase 3: async LLM router fallback — run when keyword rules are inconclusive.
+/// Always sends an event back via `tx` (RouterSuggestion / RouterNormal /
+/// RouterFailed) so the UI event loop can dispatch the original task.
+async fn run_router_llm_check(
+    tx: &tokio::sync::mpsc::UnboundedSender<DualPlanEvent>,
+    task: String,
+    config: Config,
+    dp_config: crate::dual_plan::config::DualPlanConfig,
+) {
+    use crate::client::DeepSeekClient;
+    use crate::dual_plan::pipeline::parse_structured;
+    use crate::dual_plan::prompts;
+
+    let client = match DeepSeekClient::new(&config) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = tx.send(DualPlanEvent::RouterFailed {
+                task,
+                error: format!("Failed to create client: {err}"),
+            });
+            return;
+        }
+    };
+
+    let router_model = dp_config
+        .router_model
+        .as_deref()
+        .unwrap_or("deepseek-v4-flash");
+    let system_prompt = "你是一个任务路由器，判断用户输入应走 dual-plan 还是 normal。只输出 JSON。";
+    let user_prompt = prompts::router_prompt(&task);
+
+    let raw = match client
+        .dual_plan_complete(
+            router_model,
+            system_prompt,
+            &user_prompt,
+            dp_config.router_temperature,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = tx.send(DualPlanEvent::RouterFailed {
+                task,
+                error: format!("LLM call failed: {err}"),
+            });
+            return;
+        }
+    };
+
+    let parsed: Result<crate::dual_plan::schemas::RouteDecision, _> = parse_structured(&raw);
+    match parsed {
+        Ok(decision) => {
+            if decision.route == crate::dual_plan::schemas::Route::DualPlan {
+                let _ = tx.send(DualPlanEvent::RouterSuggestion {
+                    task,
+                    reason: decision.reason,
+                });
+            } else {
+                let _ = tx.send(DualPlanEvent::RouterNormal {
+                    task,
+                    reason: decision.reason,
+                });
+            }
+        }
+        Err(err) => {
+            let _ = tx.send(DualPlanEvent::RouterFailed {
+                task,
+                error: format!("Parse error: {err}"),
+            });
+        }
+    }
+}
+
+/// Classify a router‑LLM error string into a user‑friendly UI message.
+fn classify_router_error_message(err: &str) -> String {
+    let lower = err.to_lowercase();
+    let is_limit_error = lower.contains("insufficient balance")
+        || lower.contains("insufficient_balance")
+        || lower.contains("quota")
+        || lower.contains("billing")
+        || lower.contains("402")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("hourly limit")
+        || lower.contains("hourly_limit")
+        || lower.contains("limit exceeded")
+        || lower.contains("limit_exceeded");
+
+    if is_limit_error {
+        let is_opencode = lower.contains("opencode") || lower.contains("model group=opencode");
+        if is_opencode {
+            "LLM Router 不可用：opencode 模型额度/余额不足或达到小时限制。已按普通 Agent 处理。"
+                .to_string()
+        } else {
+            "LLM Router 不可用：模型额度/余额不足或达到限流。已按普通 Agent 处理。".to_string()
+        }
+    } else {
+        // Truncate error details so the UI doesn't flood with HTTP bodies.
+        let snippet: String = err.chars().take(140).collect();
+        format!("LLM Router 失败，已按普通 Agent 处理：{snippet}")
+    }
 }
 
 #[cfg(test)]

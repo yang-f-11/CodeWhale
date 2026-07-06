@@ -316,6 +316,60 @@ fn provider_base_url_table_key(provider: ApiProvider) -> anyhow::Result<&'static
     }
 }
 
+/// Persist a set of string keys into the `[dual_plan]` TOML table.  Only the
+/// supplied keys are touched; any keys already in `[dual_plan]` that are *not*
+/// in `fields` are left unchanged.  When `fields` is empty this is a no-op:
+/// the file is not written and `[dual_plan]` is not created.
+pub(crate) fn persist_dual_plan_string_fields(
+    config_path: Option<&Path>,
+    fields: &[(&str, &str)],
+) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    use std::fs;
+
+    if fields.is_empty() {
+        return config_toml_path(config_path);
+    }
+
+    let path = config_toml_path(config_path)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
+    }
+
+    let (mut doc, original_raw) = if path.exists() {
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read config at {}", path.display()))?;
+        let doc: toml::Value = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse config at {}", path.display()))?;
+        (doc, Some(raw))
+    } else {
+        (toml::Value::Table(toml::value::Table::new()), None)
+    };
+
+    let table = doc
+        .as_table_mut()
+        .context("config.toml root must be a table")?;
+    let dual_entry = table
+        .entry("dual_plan".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
+    let dual_table = dual_entry
+        .as_table_mut()
+        .context("`dual_plan` section in config.toml must be a table")?;
+    for (key, value) in fields {
+        dual_table.insert(key.to_string(), toml::Value::String(value.to_string()));
+    }
+
+    if let Some(raw) = original_raw {
+        save_toml_preserving_comments(&path, &doc, &raw)?;
+    } else {
+        let body = toml::to_string_pretty(&doc).context("failed to serialize config.toml")?;
+        fs::write(&path, body)
+            .with_context(|| format!("failed to write config at {}", path.display()))?;
+    }
+    Ok(path)
+}
+
 pub(crate) fn config_toml_path(config_path: Option<&Path>) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
 
@@ -599,5 +653,101 @@ mod tests {
             body.contains("allow_shell = true"),
             "new key not written: {body}"
         );
+    }
+
+    // ── persist_dual_plan_string_fields ──
+
+    #[test]
+    fn persist_dual_plan_writes_fields_under_dual_plan_table() {
+        let temp_root = temp_root("codewhale-dual-plan-persist");
+        fs::create_dir_all(&temp_root).unwrap();
+        let _guard = EnvGuard::new(&temp_root);
+
+        let path = temp_root.join(".deepseek").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "# top comment\nmodel = \"deepseek-v4-flash\"\n").unwrap();
+
+        let written = persist_dual_plan_string_fields(
+            Some(&path),
+            &[
+                ("primary_model", "deepseek-v4-pro"),
+                ("secondary_model", "deepseek-v4-flash"),
+                ("judge_model", "deepseek-v4-pro"),
+                ("finalizer_model", "deepseek-v4-flash"),
+            ],
+        )
+        .expect("persist should succeed");
+
+        let body = fs::read_to_string(&written).expect("written file should be readable");
+        // Top-level keys preserved.
+        assert!(body.contains("# top comment"), "prefix comment lost");
+        assert!(
+            body.contains("model = \"deepseek-v4-flash\""),
+            "top-level model preserved"
+        );
+        // [dual_plan] section must exist.
+        assert!(body.contains("[dual_plan]"), "[dual_plan] table missing");
+        assert!(
+            body.contains("primary_model = \"deepseek-v4-pro\""),
+            "primary_model not written"
+        );
+        assert!(
+            body.contains("secondary_model = \"deepseek-v4-flash\""),
+            "secondary_model not written"
+        );
+        assert!(
+            body.contains("judge_model = \"deepseek-v4-pro\""),
+            "judge_model not written"
+        );
+        assert!(
+            body.contains("finalizer_model = \"deepseek-v4-flash\""),
+            "finalizer_model not written"
+        );
+    }
+
+    #[test]
+    fn persist_dual_plan_round_trips_through_config_load() {
+        let temp_root = temp_root("codewhale-dual-plan-roundtrip");
+        fs::create_dir_all(&temp_root).unwrap();
+        let _guard = EnvGuard::new(&temp_root);
+
+        let path = temp_root.join(".deepseek").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+
+        persist_dual_plan_string_fields(
+            Some(&path),
+            &[
+                ("primary_model", "deepseek-v4-flash"),
+                ("secondary_model", "deepseek-v4-pro"),
+            ],
+        )
+        .unwrap();
+
+        // Reload via Config — verify the fields are in [dual_plan].
+        let cfg = crate::config::Config::load(Some(path), None).expect("config should load");
+        let dp = cfg.dual_plan.expect("dual_plan should be present");
+        assert_eq!(dp.primary_model.as_deref(), Some("deepseek-v4-flash"));
+        assert_eq!(dp.secondary_model.as_deref(), Some("deepseek-v4-pro"));
+        // Un-set fields remain None.
+        assert!(dp.judge_model.is_none());
+        assert!(dp.finalizer_model.is_none());
+    }
+
+    #[test]
+    fn persist_dual_plan_noop_on_empty_fields() {
+        let temp_root = temp_root("codewhale-dual-plan-empty");
+        fs::create_dir_all(&temp_root).unwrap();
+        let _guard = EnvGuard::new(&temp_root);
+
+        let path = temp_root.join(".deepseek").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+
+        let result = persist_dual_plan_string_fields(Some(&path), &[]);
+        assert!(result.is_ok());
+        let body = fs::read_to_string(&path).unwrap();
+        // No [dual_plan] section should have been written when fields are empty.
+        assert!(!body.contains("[dual_plan]"));
     }
 }

@@ -13,6 +13,7 @@
 use crate::tui::app::{App, AppAction};
 
 use super::CommandResult;
+use super::dual_plan_models::models_action;
 
 /// Run `/dual-plan <task|confirm|cancel>`.
 pub fn dual_plan(app: &mut App, arg: Option<&str>) -> CommandResult {
@@ -29,6 +30,12 @@ fn dual_plan_action(arg: Option<&str>) -> CommandResult {
         Some(a) => a,
         None => return CommandResult::error(dual_plan_usage()),
     };
+
+    // /dual-plan models [args...]
+    if let Some(models_arg) = arg.strip_prefix("models") {
+        let rest = models_arg.trim().to_string();
+        return models_action(&rest);
+    }
 
     match arg {
         "confirm" | "yes" | "y" => CommandResult::action(AppAction::DualPlanConfirm),

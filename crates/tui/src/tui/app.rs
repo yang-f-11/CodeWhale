@@ -1389,6 +1389,10 @@ pub struct App {
     /// `DualPlanConfirm` (inject into plan executor) or `DualPlanCancel`
     /// (discard). `None` when no dual-plan is awaiting confirmation.
     pub pending_dual_plan: Option<crate::dual_plan::schemas::FinalExecutionPlan>,
+    /// Pending router suggestion: (task_text, reason).  Set when the auto- Router
+    /// suggests dual-plan for a plain user input; the next submit of "1" or "2"
+    /// triggers accept / decline.
+    pub router_suggestion: Option<(String, String)>,
     /// Registered hotbar actions available for future slot config/render layers.
     #[allow(dead_code)]
     pub hotbar_actions: HotbarActionRegistry,
@@ -2757,6 +2761,7 @@ impl App {
         Self {
             mode: initial_mode,
             pending_dual_plan: None,
+            router_suggestion: None,
             hotbar_actions: HotbarActionRegistry::with_builtins(),
             composer: ComposerState {
                 input: initial_input_text,
@@ -6570,6 +6575,27 @@ pub enum AppAction {
     /// Cancel the pending dual-plan: discard `app.pending_dual_plan` without
     /// executing anything.
     DualPlanCancel,
+    /// Show or update dual-plan model selections.
+    DualPlanModels {
+        update: DualPlanModelUpdate,
+    },
+}
+
+/// Model update payload for `/dual-plan models`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DualPlanModelUpdate {
+    /// Display current models (true when no args).
+    pub show: bool,
+    /// New model for primary stage.
+    pub primary: Option<String>,
+    /// New model for secondary stage.
+    pub secondary: Option<String>,
+    /// New model for judge stage.
+    pub judge: Option<String>,
+    /// New model for finalizer stage.
+    pub finalizer: Option<String>,
+    /// Persist changes to config.toml.
+    pub save: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

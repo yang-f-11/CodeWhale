@@ -11050,3 +11050,65 @@ fn six_worker_progress_storm_keeps_input_render_and_cancel_live() {
     assert_eq!(next_escape_action(&app, false), EscapeAction::CancelRequest);
     assert_eq!(ctrl_c_disposition(&app), CtrlCDisposition::CancelTurn);
 }
+
+// ── classify_router_error_message ──
+
+#[test]
+fn classify_router_error_balance_quota() {
+    for err in [
+        "Insufficient balance",
+        "insufficient_balance error",
+        "quota exceeded",
+        "billing issue 402",
+        "HTTP 402 Payment Required",
+        "rate limit exceeded",
+        "hourly limit reached",
+        "limit_exceeded for this model",
+    ] {
+        let msg = classify_router_error_message(err);
+        assert!(
+            msg.contains("LLM Router 不可用"),
+            "err={err:?}: expected limit-related msg, got {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn classify_router_error_opencode_limit() {
+    for err in [
+        "opencode insufficient balance",
+        "Model Group=opencode/hourly limit exceeded",
+        "Received Model Group=opencode/ quota exhausted",
+        "opencode rate limit",
+    ] {
+        let msg = classify_router_error_message(err);
+        assert!(
+            msg.contains("opencode"),
+            "err={err:?}: expected opencode mention, got {msg:?}"
+        );
+        assert!(
+            msg.contains("LLM Router 不可用"),
+            "err={err:?}: expected limit msg, got {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn classify_router_error_other() {
+    let msg = classify_router_error_message("connection timed out");
+    assert!(
+        msg.contains("失败，已按普通 Agent 处理"),
+        "expected generic failure msg, got {msg:?}"
+    );
+}
+
+#[test]
+fn classify_router_error_truncates_long_messages() {
+    let long = "x".repeat(500);
+    let msg = classify_router_error_message(&long);
+    assert!(
+        msg.len() < 300,
+        "error message should be truncated: len={}",
+        msg.len()
+    );
+}

@@ -104,6 +104,49 @@ pub struct DualPlanConfig {
     /// calling the router model.
     #[serde(default = "default_true")]
     pub rule_first: bool,
+
+    // ── Phase 4: stage‑level timeout / retry / fallback ──
+    /// Fallback strategy when a stage fails.
+    #[serde(default)]
+    pub fallback_strategy: DualPlanFallbackStrategy,
+
+    /// Per‑stage timeout overrides (seconds).  When unset, fall back to
+    /// `timeout_seconds`.
+    #[serde(default)]
+    pub primary_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub secondary_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub judge_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub finalizer_timeout_seconds: Option<u64>,
+
+    /// Per‑stage retry counts on transient errors.  Default 0 (no retry).
+    #[serde(default)]
+    pub primary_retries: u32,
+    #[serde(default)]
+    pub secondary_retries: u32,
+    #[serde(default)]
+    pub judge_retries: u32,
+    #[serde(default)]
+    pub finalizer_retries: u32,
+}
+
+/// Fallback behaviour when a pipeline stage fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DualPlanFallbackStrategy {
+    /// Any failure → abort the pipeline.
+    Abort,
+    /// Primary failure → abort.  Secondary / judge failure → fall back to
+    /// primary‑only plan.
+    PrimaryOnly,
+}
+
+impl Default for DualPlanFallbackStrategy {
+    fn default() -> Self {
+        Self::Abort
+    }
 }
 
 impl Default for DualPlanConfig {
@@ -122,6 +165,15 @@ impl Default for DualPlanConfig {
             auto_execute: default_false(),
             require_confirm_before_execute: default_true(),
             rule_first: default_true(),
+            fallback_strategy: DualPlanFallbackStrategy::default(),
+            primary_timeout_seconds: None,
+            secondary_timeout_seconds: None,
+            judge_timeout_seconds: None,
+            finalizer_timeout_seconds: None,
+            primary_retries: 0,
+            secondary_retries: 0,
+            judge_retries: 0,
+            finalizer_retries: 0,
         }
     }
 }
@@ -139,6 +191,34 @@ impl DualPlanConfig {
             DualPlanStage::Router => self.router_model.as_deref(),
         }
         .unwrap_or(session_model)
+    }
+
+    /// Resolve timeout in seconds for a stage, falling back to global.
+    #[must_use]
+    pub fn resolve_timeout_seconds(&self, stage: DualPlanStage) -> u64 {
+        match stage {
+            DualPlanStage::Primary => self.primary_timeout_seconds.unwrap_or(self.timeout_seconds),
+            DualPlanStage::Secondary => self
+                .secondary_timeout_seconds
+                .unwrap_or(self.timeout_seconds),
+            DualPlanStage::Judge => self.judge_timeout_seconds.unwrap_or(self.timeout_seconds),
+            DualPlanStage::Finalizer => self
+                .finalizer_timeout_seconds
+                .unwrap_or(self.timeout_seconds),
+            DualPlanStage::Router => self.timeout_seconds,
+        }
+    }
+
+    /// Resolve retry count for a stage.
+    #[must_use]
+    pub fn resolve_retries(&self, stage: DualPlanStage) -> u32 {
+        match stage {
+            DualPlanStage::Primary => self.primary_retries,
+            DualPlanStage::Secondary => self.secondary_retries,
+            DualPlanStage::Judge => self.judge_retries,
+            DualPlanStage::Finalizer => self.finalizer_retries,
+            DualPlanStage::Router => 0,
+        }
     }
 }
 

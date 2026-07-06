@@ -24,7 +24,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 
-use super::config::{DualPlanConfig, DualPlanStage};
+use super::config::{DualPlanConfig, DualPlanFallbackStrategy, DualPlanStage};
 use super::prompts;
 use super::schemas::{
     CandidateAnswer, FinalExecutionPlan, JudgeResult, ModelRole, PipelineResult, RiskLevel,
@@ -74,20 +74,67 @@ impl<L: DualPlanLlm> DualPlanPipeline<L> {
         }
     }
 
-    /// Run the full pipeline and return the complete result including all
-    /// intermediate outputs so the UI can render a Judge analysis panel.
+    /// Run the full pipeline with per‑stage timeout / retry / fallback.
     ///
-    /// `primary` and `secondary` run concurrently via `tokio::try_join!`.
-    /// `judge` runs after both succeed. `finalizer` runs after `judge`
-    /// succeeds. Any parse failure short-circuits to `Err`.
+    /// `primary` and `secondary` run concurrently with independent
+    /// per‑stage timeout.  When `fallback_strategy = PrimaryOnly` and
+    /// `secondary` or `judge` fails, the pipeline continues with a
+    /// primary‑only plan (warnings are recorded).
     pub async fn run(&self, user_task: &str) -> Result<PipelineResult> {
-        let (primary, secondary) =
-            tokio::try_join!(self.call_primary(user_task), self.call_secondary(user_task))?;
+        let mut warnings: Vec<String> = Vec::new();
 
-        let judge = self.call_judge(user_task, &primary, &secondary).await?;
+        // ── primary + secondary (concurrent, independent timeout) ──
+        let primary_fut = self.call_primary_with_retry(user_task);
+        let secondary_fut = self.call_secondary_with_retry(user_task);
 
+        let (primary_result, secondary_result) = tokio::join!(primary_fut, secondary_fut);
+
+        // Primary failure is always fatal.
+        let primary = primary_result?;
+
+        // Secondary failure → may fall back.
+        let secondary = match secondary_result {
+            Ok(s) => s,
+            Err(err) => {
+                if self.config.fallback_strategy == DualPlanFallbackStrategy::PrimaryOnly {
+                    let warning = format!(
+                        "Secondary 模型失败（{}），已降级为 primary_only。",
+                        err.to_string().chars().take(120).collect::<String>()
+                    );
+                    warnings.push(warning.clone());
+                    self.make_fallback_candidate(&primary, &warning)
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        // ── judge ──
+        let judge = match self
+            .call_judge_with_retry(user_task, &primary, &secondary)
+            .await
+        {
+            Ok(j) => j,
+            Err(err) => {
+                if self.config.fallback_strategy == DualPlanFallbackStrategy::PrimaryOnly {
+                    let warning = format!(
+                        "Judge 模型失败（{}），已降级为 primary_only。",
+                        err.to_string().chars().take(120).collect::<String>()
+                    );
+                    warnings.push(warning.clone());
+                    JudgeResult {
+                        final_direction: warning,
+                        ..Default::default()
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+
+        // ── finalizer ──
         let final_plan = self
-            .call_finalizer(user_task, &primary, &secondary, &judge)
+            .call_finalizer_with_retry(user_task, &primary, &secondary, &judge)
             .await?;
 
         Ok(PipelineResult {
@@ -95,7 +142,139 @@ impl<L: DualPlanLlm> DualPlanPipeline<L> {
             secondary,
             judge,
             final_plan,
+            warnings,
         })
+    }
+
+    /// Build a placeholder `CandidateAnswer` for fallback scenarios.
+    fn make_fallback_candidate(&self, _primary: &CandidateAnswer, reason: &str) -> CandidateAnswer {
+        let model = self.stage_model(DualPlanStage::Secondary).to_string();
+        CandidateAnswer {
+            model_role: ModelRole::Secondary,
+            model_name: model,
+            answer: format!("(secondary 降级，使用 primary 方案：{})", reason),
+            assumptions: Vec::new(),
+            proposed_steps: Vec::new(),
+            risks: Vec::new(),
+            validation: Vec::new(),
+            confidence: None,
+        }
+    }
+
+    /// Call primary with per‑stage timeout and retry.
+    async fn call_primary_with_retry(&self, user_task: &str) -> Result<CandidateAnswer> {
+        let max = self.config.resolve_retries(DualPlanStage::Primary);
+        let timeout =
+            Duration::from_secs(self.config.resolve_timeout_seconds(DualPlanStage::Primary));
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..=max {
+            let result = tokio::time::timeout(timeout, self.call_primary(user_task)).await;
+            let err = match result {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(e)) => e,
+                Err(_) => anyhow::anyhow!("primary timed out after {timeout:?}"),
+            };
+            if !is_transient_error(&err) {
+                return Err(err);
+            }
+            last = Some(err);
+            if attempt < max {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// Call secondary with per‑stage timeout and retry.
+    async fn call_secondary_with_retry(&self, user_task: &str) -> Result<CandidateAnswer> {
+        let max = self.config.resolve_retries(DualPlanStage::Secondary);
+        let timeout = Duration::from_secs(
+            self.config
+                .resolve_timeout_seconds(DualPlanStage::Secondary),
+        );
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..=max {
+            let result = tokio::time::timeout(timeout, self.call_secondary(user_task)).await;
+            let err = match result {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(e)) => e,
+                Err(_) => anyhow::anyhow!("secondary timed out after {timeout:?}"),
+            };
+            if !is_transient_error(&err) {
+                return Err(err);
+            }
+            last = Some(err);
+            if attempt < max {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// Call judge with per‑stage timeout and retry.
+    async fn call_judge_with_retry(
+        &self,
+        user_task: &str,
+        primary: &CandidateAnswer,
+        secondary: &CandidateAnswer,
+    ) -> Result<JudgeResult> {
+        let max = self.config.resolve_retries(DualPlanStage::Judge);
+        let timeout =
+            Duration::from_secs(self.config.resolve_timeout_seconds(DualPlanStage::Judge));
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..=max {
+            let result =
+                tokio::time::timeout(timeout, self.call_judge(user_task, primary, secondary)).await;
+            let err = match result {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(e)) => e,
+                Err(_) => anyhow::anyhow!("judge timed out after {timeout:?}"),
+            };
+            if !is_transient_error(&err) {
+                return Err(err);
+            }
+            last = Some(err);
+            if attempt < max {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// Call finalizer with per‑stage timeout and retry.
+    async fn call_finalizer_with_retry(
+        &self,
+        user_task: &str,
+        primary: &CandidateAnswer,
+        secondary: &CandidateAnswer,
+        judge: &JudgeResult,
+    ) -> Result<FinalExecutionPlan> {
+        let max = self.config.resolve_retries(DualPlanStage::Finalizer);
+        let timeout = Duration::from_secs(
+            self.config
+                .resolve_timeout_seconds(DualPlanStage::Finalizer),
+        );
+        let mut last: Option<anyhow::Error> = None;
+        for attempt in 0..=max {
+            let result = tokio::time::timeout(
+                timeout,
+                self.call_finalizer(user_task, primary, secondary, judge),
+            )
+            .await;
+            let err = match result {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(e)) => e,
+                Err(_) => anyhow::anyhow!("finalizer timed out after {timeout:?}"),
+            };
+            if !is_transient_error(&err) {
+                return Err(err);
+            }
+            last = Some(err);
+            if attempt < max {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        Err(last.unwrap())
     }
 
     /// The configuration this pipeline was built with.
@@ -295,6 +474,13 @@ impl DualPlanLlm for crate::client::DeepSeekClient {
 #[must_use]
 pub fn render_pipeline_result(result: &PipelineResult) -> String {
     let mut out = render_judge_analysis(&result.judge, &result.primary, &result.secondary);
+    // Show warnings from fallback / retry.
+    if !result.warnings.is_empty() {
+        out.push_str("\n\n⚠ 流水线警告：\n");
+        for w in &result.warnings {
+            out.push_str(&format!("  · {w}\n"));
+        }
+    }
     out.push_str("\n\n");
     out.push_str(&render_final_plan(&result.final_plan));
     out
@@ -461,6 +647,40 @@ pub fn render_final_plan(plan: &FinalExecutionPlan) -> String {
 #[must_use]
 pub fn render_plan(plan: &FinalExecutionPlan) -> String {
     render_final_plan(plan)
+}
+
+// ── Helpers ──
+
+/// Returns true for transient (retryable) errors: network, timeout, 5xx,
+/// rate-limit.  Returns false for permanent errors: 4xx, parse failures,
+/// invalid model.
+fn is_transient_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string().to_lowercase();
+    // Permanent errors — no retry.
+    if msg.contains("4xx")
+        || msg.contains("invalid model")
+        || msg.contains("invalid temperature")
+        || msg.contains("解析失败")
+        || msg.contains("parse error")
+        || msg.contains("unexpected api response shape")
+    {
+        return false;
+    }
+    // Transient errors — safe to retry.
+    if msg.contains("timeout")
+        || msg.contains("timed out")
+        || msg.contains("5xx")
+        || msg.contains("rate limit")
+        || msg.contains("rate_limit")
+        || msg.contains("connection")
+        || msg.contains("network")
+        || msg.contains("temporary")
+        || msg.contains("transient")
+    {
+        return true;
+    }
+    // Conservative default: don't retry unknown errors.
+    false
 }
 
 #[cfg(test)]
